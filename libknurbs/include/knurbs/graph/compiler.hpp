@@ -35,6 +35,9 @@ namespace knurbs::graph {
 	struct compile_options {
 		std::uint32_t max_repeat_count = 64;
 		std::size_t   max_steps        = 4096;
+		// The settings of the nodes that expanding repeat groups and templates makes, as JSON, add up to at most this
+		// many bytes (a nested repeat group's settings hold its whole inner graph, and every copy has them).
+		std::size_t max_expanded_bytes = 64 * 1024 * 1024;
 		// Where template nodes find their templates; without one, every template node is missing.
 		ref<template_library> templates;
 	};
@@ -62,7 +65,7 @@ namespace knurbs::graph {
 	// the same way, with the reason ("repeat: ..." or "template <id>: ..."): a repeat node with malformed settings or a
 	// count outside 1 to `max_repeat_count`, a template that is malformed, of another domain, contains itself (the
 	// message lists the template IDs of the cycle) or has a parameter whose value is of another type than the setting
-	// it overrides, and an expansion past `max_steps` nodes.
+	// it overrides, and an expansion past `max_steps` nodes or `max_expanded_bytes`.
 	//
 	// Throws error::invalid_argument for a cycle that no `breaks_cycles` node breaks (the message lists the IDs of the
 	// nodes of the cycle, in order).

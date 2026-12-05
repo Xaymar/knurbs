@@ -432,6 +432,28 @@ static void test_repeat_malformed_settings(void**)
 	assert_string_equal(diag_of(*g.compile_now(), no_count).c_str(), "repeat: missing count");
 }
 
+// The settings an expansion copies are bounded too (a nested repeat group's settings hold its whole inner graph, and
+// every copy has them): past compile_options::max_expanded_bytes the expanding node is disabled.
+static void test_repeat_expanded_bytes_limit(void**)
+{
+	auto big = data::create();
+	big->set_string("blob", std::string(100'000, 'x'));
+	auto def = carried_chain(pass_node(probe_id, big), 64);
+
+	fixture f;
+	node_id src, sink;
+	auto    rep = chain_in_graph(f, def, src, sink);
+	compile_options options;
+	options.max_expanded_bytes = 1'000'000;
+	auto msg                   = diag_of(*f.compile_now(options), rep);
+	assert_true(msg.starts_with("repeat: expands to "));
+	assert_true(msg.ends_with(" bytes of settings, more than 1000000"));
+
+	// The default (64 MiB) takes it.
+	assert_true(diag_of(*f.compile_now(), rep).empty());
+	assert_int_equal(compile_options{}.max_expanded_bytes, 64 * 1024 * 1024);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -441,6 +463,7 @@ int main()
 		cmocka_unit_test(test_repeat_reverse_iteration_index),
 		cmocka_unit_test(test_repeat_count_limits),
 		cmocka_unit_test(test_repeat_nested_steps_multiply),
+		cmocka_unit_test(test_repeat_expanded_bytes_limit),
 		cmocka_unit_test(test_repeat_ids_stable),
 		cmocka_unit_test(test_repeat_settings_keys),
 		cmocka_unit_test(test_repeat_nested_keys_and_chain),

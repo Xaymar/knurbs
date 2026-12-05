@@ -28,6 +28,25 @@ namespace knurbs::graph::detail {
 			return result;
 		}
 
+		// The size of what a copy of `n` holds in settings, as JSON (see compile_options::max_expanded_bytes).
+		std::size_t settings_bytes(const node_record& n)
+		{
+			std::size_t bytes = n.settings ? n.settings->to_json().size() : 0;
+			for (auto& s : n.slots) {
+				bytes += s.settings ? s.settings->to_json().size() : 0;
+			}
+			return bytes;
+		}
+
+		// Throws error::invalid_argument when `added` more bytes would take `used` past the limit of `options`.
+		void check_bytes(const compile_options& options, std::size_t used, std::size_t added)
+		{
+			if (added > options.max_expanded_bytes || used > options.max_expanded_bytes - added) {
+				throw error::invalid_argument("expands to " + std::to_string(used + added) + " bytes of settings, more than "
+					+ std::to_string(options.max_expanded_bytes));
+			}
+		}
+
 		bool has_pin(const std::map<pin_id, bool>& pins, pin_id pin, bool output)
 		{
 			auto it = pins.find(pin);
@@ -107,8 +126,8 @@ namespace knurbs::graph::detail {
 				: types_(types), options_(options), repeat_(repeat)
 			{}
 
-			// `total` is the number of nodes the graph has now, this one included.
-			expansion expand(std::size_t total) const
+			// `total` is the number of nodes the graph has now, this one included; `bytes` what expanding took so far.
+			expansion expand(std::size_t total, std::size_t bytes) const
 			{
 				std::uint64_t count = 0;
 				{
@@ -154,8 +173,19 @@ namespace knurbs::graph::detail {
 				if (total - 1 + added > options_.max_steps) {
 					fail("expands to " + std::to_string(total - 1 + added) + " nodes, more than " + std::to_string(options_.max_steps));
 				}
+				std::size_t per_copy = 0;
+				for (auto& n : sub.nodes) {
+					per_copy += settings_bytes(n);
+				}
+				// count <= max_repeat_count (32 bits) and per_copy is the size of data in memory: no overflow.
+				try {
+					check_bytes(options_, bytes, static_cast<std::size_t>(count) * per_copy);
+				} catch (const error::invalid_argument& e) {
+					fail(e.what());
+				}
 
 				expansion result;
+				result.bytes = static_cast<std::size_t>(count) * per_copy;
 				for (std::uint64_t i = 0; i < count; ++i) {
 					for (auto& n : sub.nodes) {
 						result.nodes.push_back(copy_node(n, i, count));
@@ -258,8 +288,8 @@ namespace knurbs::graph::detail {
 				: options_(options), node_(node), resolved_(resolved), domain_(domain)
 			{}
 
-			// `total` is the number of nodes the graph has now, this one included.
-			expansion expand(std::size_t total) const
+			// `total` is the number of nodes the graph has now, this one included; `bytes` what expanding took so far.
+			expansion expand(std::size_t total, std::size_t bytes) const
 			{
 				ref<snapshot> inside;
 				try {
@@ -275,9 +305,19 @@ namespace knurbs::graph::detail {
 						 + std::to_string(options_.max_steps));
 				}
 
+				for (auto& n : inside->nodes()) {
+					bytes += settings_bytes(n);
+				}
+				try {
+					check_bytes(options_, 0, bytes);
+				} catch (const error::invalid_argument& e) {
+					fail(e.what());
+				}
+
 				expansion result;
 				for (auto& n : inside->nodes()) {
 					result.nodes.push_back(copy_node(n));
+					result.bytes += settings_bytes(result.nodes.back());
 				}
 				for (auto& w : inside->wires()) {
 					result.wires.push_back({derived(w.from), derived(w.to)});
@@ -435,6 +475,7 @@ namespace knurbs::graph::detail {
 		std::map<node_id, std::vector<std::string>> inside;
 		std::set<node_id>                           unresolved; // templates that are not in the library
 		bool                                        changed = false;
+		std::size_t                                 bytes   = 0; // see compile_options::max_expanded_bytes
 		for (;;) {
 			auto it = std::ranges::find_if(g.nodes, [&](const node_record& n) {
 				return !failed.contains(n.id) && (is_repeat(n) || (is_template(n) && !unresolved.contains(n.id)));
@@ -451,7 +492,7 @@ namespace knurbs::graph::detail {
 			expansion e;
 			try {
 				if (is_repeat(node)) {
-					e = expander(types, options, node).expand(g.nodes.size());
+					e = expander(types, options, node).expand(g.nodes.size(), bytes);
 				} else {
 					resolved_template resolved = resolve_template(options.templates.get(), *node.settings);
 					if (!resolved.file) {
@@ -468,7 +509,7 @@ namespace knurbs::graph::detail {
 						continue;
 					}
 					chain.push_back(id);
-					e = template_expander(options, node, resolved, snap.domain()).expand(g.nodes.size());
+					e = template_expander(options, node, resolved, snap.domain()).expand(g.nodes.size(), bytes);
 				}
 			} catch (const std::exception& ex) {
 				std::string what = ex.what();
@@ -479,6 +520,7 @@ namespace knurbs::graph::detail {
 			for (auto& n : e.nodes) {
 				inside[n.id] = chain;
 			}
+			bytes += e.bytes;
 			inline_expansion(g, index, std::move(e));
 			changed = true;
 		}

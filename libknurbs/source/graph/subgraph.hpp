@@ -60,6 +60,7 @@ namespace knurbs::graph::detail {
 		std::vector<wire_record>              wires;
 		std::map<pin_id, pin_id>              outputs; // an output pin of the expanded node -> the pin that replaces it
 		std::map<pin_id, std::vector<pin_id>> inputs;  // an input pin of the expanded node -> the pins that replace it
+		std::size_t                           bytes = 0; // the settings of `nodes` as JSON (see max_expanded_bytes)
 	};
 
 	// The nodes, wires and publications of a graph, as the expansion edits them.
@@ -85,7 +86,8 @@ namespace knurbs::graph::detail {
 	// A node that cannot be expanded stays too, and `failed` gets the reason for it ("repeat: ..." or
 	// "template <id>: ..."): a repeat node with malformed settings or a count outside 1 to `options.max_repeat_count`,
 	// a template that is malformed, of another domain, contains itself (the message lists the template IDs of the
-	// cycle) or has a parameter of the wrong type, and an expansion past `options.max_steps` nodes.
+	// cycle) or has a parameter of the wrong type, and an expansion past `options.max_steps` nodes or
+	// `options.max_expanded_bytes`.
 	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed);
 
 } // namespace knurbs::graph::detail
