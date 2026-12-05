@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <exception>
+#include <format>
+#include <string>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -15,6 +17,20 @@ namespace knurbs::graph::detail {
 	// the call threw or was skipped.
 	template<class R>
 	using dispatch_result = std::conditional_t<std::is_void_v<R>, bool, std::optional<R>>;
+
+	// Disables the node and logs it, once per failure, at level::error. No executor lock may be held.
+	inline void fail_node(exec_node& n, const char* what) noexcept
+	{
+		if (!n.state->fail(what, n.settings_gen)) {
+			return;
+		}
+		if (n.logger) {
+			try {
+				n.logger->write(log::level::error, std::format("graph: node {} ({}) disabled: {}", n.id.to_string(), n.type_id, what ? what : ""));
+			} catch (...) {
+			}
+		}
+	}
 
 	// Every call into a node instance goes through here: `f(instance)` runs with strong references to the node and its
 	// instance held for the call, and with no executor lock held (the caller's duty). A throw is caught and disables the
@@ -49,9 +65,9 @@ namespace knurbs::graph::detail {
 				return r;
 			}
 		} catch (const std::exception& e) {
-			keep->state->fail(e.what());
+			fail_node(*keep, e.what());
 		} catch (...) {
-			keep->state->fail("unknown exception");
+			fail_node(*keep, "unknown exception");
 		}
 		return result{};
 	}

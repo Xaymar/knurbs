@@ -27,17 +27,62 @@ namespace knurbs::graph {
 			average_ns = runs == 1 ? ns : average_ns + (ns - average_ns) / 16;
 		}
 
-		void node_runtime::fail(const char* what) noexcept
+		bool node_runtime::fail(const char* what, std::uint64_t gen) noexcept
 		{
 			std::lock_guard guard(lock);
-			if (failed) {
-				return;
+			if (failed || gen != settings_gen) {
+				return false;
 			}
 			failed = true;
 			try {
 				failure = what ? what : "";
 			} catch (...) {
 			}
+			return true;
+		}
+
+		std::uint64_t node_runtime::settle(std::string json, std::vector<ref<node_instance>>& dropped)
+		{
+			std::lock_guard guard(lock);
+			if (settings_gen == 0 || json != settings_json) {
+				settings_json = std::move(json);
+				++settings_gen;
+				failed = false;
+				failure.clear();
+				if (activated_for) {
+					dropped.push_back(std::move(activated_for));
+					activated_for = {};
+				}
+			}
+			return settings_gen;
+		}
+
+		void node_runtime::touch(timestamp t) noexcept
+		{
+			std::lock_guard guard(lock);
+			last_active = std::max(last_active, t);
+		}
+
+		bool node_runtime::claim_activation(const ref<node_instance>& instance, ref<node_instance>& dropped)
+		{
+			std::lock_guard guard(lock);
+			if (!instance || activated_for.get() == instance.get()) {
+				return false;
+			}
+			dropped       = std::move(activated_for);
+			activated_for = instance;
+			return true;
+		}
+
+		bool node_runtime::claim_deactivation(const ref<node_instance>& instance, timestamp limit, ref<node_instance>& dropped)
+		{
+			std::lock_guard guard(lock);
+			if (!instance || activated_for.get() != instance.get() || last_active >= limit) {
+				return false;
+			}
+			dropped       = std::move(activated_for);
+			activated_for = {};
+			return true;
 		}
 
 		bool node_runtime::is_failed() const noexcept
@@ -56,7 +101,7 @@ namespace knurbs::graph {
 		} // namespace
 
 		executor_impl::executor_impl(ref<core> c, ref<instance_store> store, options opts)
-			: core_(c), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
+			: core_(c), logger_(c->logger()), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
 		{
 			options_ = std::move(opts);
 
@@ -104,6 +149,7 @@ namespace knurbs::graph {
 
 			auto result    = make<prepared_plan>();
 			result->source = p;
+			std::vector<ref<node_instance>> dropped; // released after the loop, with no lock held
 			for (auto& rec : snap.nodes()) {
 				if (!enabled.contains(rec.id)) {
 					continue;
@@ -115,6 +161,9 @@ namespace knurbs::graph {
 				n->instance      = store_->find(rec.id);
 				n->state         = states.at(rec.id);
 				n->breaks_cycles = impl.breakers.contains(rec.id);
+				n->keep_active   = rec.settings && rec.settings->has("keep-active") && rec.settings->get_bool("keep-active");
+				n->logger        = logger_;
+				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string(), dropped);
 				for (auto& pin : rec.pins) {
 					if (pin.output) {
 						continue;
@@ -146,6 +195,14 @@ namespace knurbs::graph {
 			for (auto& [root, sched] : impl.schedules) {
 				root_run run;
 				run.deferred = sched.deferred;
+				for (auto& info : impl.root_list) {
+					if (info.node == root) {
+						run.clock = info.r;
+					}
+				}
+				if (run.clock.num > 0 && run.clock.den > 0) {
+					result->idle_limit = std::max(result->idle_limit, tick_time(run.clock, 1) + 1);
+				}
 				for (auto& id : sched.nodes) {
 					auto& n = result->nodes.at(id);
 					run.nodes.push_back(n);
@@ -198,20 +255,88 @@ namespace knurbs::graph {
 				throw error::invalid_argument("executor: " + root.to_string() + " is not a clock root of the plan");
 			}
 
+			// Which nodes take part this tick, and what inputs they are given. No executor lock is held.
+			activity_map act = plan_activity(*p, it->second, root, t);
+			for (auto& [id, a] : act) {
+				p->nodes.at(id)->state->touch(t);
+			}
+			deactivate_idle(p, t);
+
 			// Nodes that break cycles output what their inputs were before this tick, so they need nothing of this tick
 			// and run first; their consumers may come in an earlier level. Then the levels in order, each one's nodes
-			// concurrently, the deferred section's levels after the root's.
+			// concurrently, the deferred section's levels after the root's. Only the nodes that take part run.
 			tick_values local;
-			auto        merge = [&](const std::vector<ref<exec_node>>& nodes, std::vector<value_map>&& outputs) {
+			auto        run = [&](const std::vector<ref<exec_node>>& group) {
+				std::vector<ref<exec_node>> nodes;
+				for (auto& n : group) {
+					if (act.contains(n->id)) {
+						nodes.push_back(n);
+					}
+				}
+				if (nodes.empty()) {
+					return;
+				}
+				auto outputs = run_level(p, nodes, t, local, act);
 				for (std::size_t i = 0; i < nodes.size(); ++i) {
 					local.insert_or_assign(nodes[i]->id, std::move(outputs[i]));
 				}
 			};
-			if (!it->second.breakers.empty()) {
-				merge(it->second.breakers, run_level(p, it->second.breakers, t, local));
-			}
+			run(it->second.breakers);
 			for (auto& level : it->second.levels) {
-				merge(level, run_level(p, level, t, local));
+				run(level);
+			}
+		}
+
+		activity_map executor_impl::plan_activity(const prepared_plan& p, const root_run& run, node_id root, timestamp t)
+		{
+			activity_map     act;
+			const tick_info  info{t, run.clock};
+			std::vector<node_id> stack;
+			auto visit = [&](node_id start) {
+				stack.push_back(start);
+				while (!stack.empty()) {
+					node_id id = stack.back();
+					stack.pop_back();
+					auto n = p.nodes.find(id);
+					if (n == p.nodes.end() || act.contains(id)) {
+						continue;
+					}
+					node_activity a;
+					auto          wanted = dispatch(n->second, [&](node_instance& i) { return i.active_inputs(info); });
+					if (wanted && !wanted->empty()) {
+						a.all    = false;
+						a.inputs = std::move(*wanted);
+					}
+					for (auto& in : n->second->inputs) {
+						if (a.all || std::ranges::find(a.inputs, in.key) != a.inputs.end()) {
+							stack.push_back(in.node);
+						}
+					}
+					act.emplace(id, std::move(a));
+				}
+			};
+			visit(root);
+			// A keep-active node runs on every tick of the roots it is upstream of; so do its own producers.
+			for (auto& n : run.nodes) {
+				if (n->keep_active) {
+					visit(n->id);
+				}
+			}
+			return act;
+		}
+
+		void executor_impl::deactivate_idle(const ref<prepared_plan>& p, timestamp t)
+		{
+			// Scanning every node on every tick is not needed: once per quarter of the idle limit is.
+			timestamp due = next_idle_scan_.load();
+			if (t < due || !next_idle_scan_.compare_exchange_strong(due, t + std::max<timestamp>(p->idle_limit / 4, 1))) {
+				return;
+			}
+			for (auto& [id, n] : p->nodes) {
+				ref<node_instance> dropped;
+				if (n->state->claim_deactivation(n->instance, t - p->idle_limit, dropped)) {
+					dispatch(n, [](node_instance& i) { i.deactivate(); });
+				}
 			}
 		}
 
@@ -219,12 +344,12 @@ namespace knurbs::graph {
 		{
 			for (;;) {
 				std::size_t i = next.fetch_add(1);
-				if (i >= nodes->size()) {
+				if (i >= nodes.size()) {
 					return;
 				}
 				std::exception_ptr failure;
 				try {
-					results[i] = owner->evaluate((*nodes)[i], t, *local);
+					results[i] = owner->evaluate(nodes[i], t, *local, *act);
 				} catch (...) {
 					failure = std::current_exception();
 				}
@@ -239,29 +364,31 @@ namespace knurbs::graph {
 		}
 
 		std::vector<value_map> executor_impl::run_level(
-			const ref<prepared_plan>& p, const std::vector<ref<exec_node>>& nodes, timestamp t, const tick_values& local)
+			const ref<prepared_plan>& p, std::vector<ref<exec_node>> nodes, timestamp t, const tick_values& local, const activity_map& act)
 		{
 			if (nodes.size() == 1) {
 				std::vector<value_map> one;
-				one.push_back(evaluate(nodes.front(), t, local));
+				one.push_back(evaluate(nodes.front(), t, local, act));
 				return one;
 			}
 
+			const std::size_t count = nodes.size();
 			auto job       = std::make_shared<level_job>();
-			job->nodes     = &nodes;
+			job->nodes     = std::move(nodes);
 			job->keep      = p;
 			job->owner     = this;
 			job->t         = t;
 			job->local     = &local;
-			job->results.resize(nodes.size());
-			job->remaining = nodes.size();
+			job->act       = &act;
+			job->results.resize(count);
+			job->remaining = count;
 
 			// Ask for as many helpers as there is work for besides this thread, one wake-up each. After stop() nobody is
 			// asked: the calling thread does it all.
 			{
 				std::lock_guard guard(pool_lock_);
 				if (!stopping_) {
-					std::size_t helpers = std::min<std::size_t>(nodes.size() - 1, worker_count_);
+					std::size_t helpers = std::min<std::size_t>(count - 1, worker_count_);
 					for (std::size_t i = 0; i < helpers; ++i) {
 						queue_.push_back(job);
 						pool_wake_.notify_one();
@@ -298,7 +425,7 @@ namespace knurbs::graph {
 			}
 		}
 
-		value_map executor_impl::evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local)
+		value_map executor_impl::evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act)
 		{
 			value_map inputs;
 			{
@@ -325,7 +452,13 @@ namespace knurbs::graph {
 			value_map outputs;
 			try {
 				if (!n->breaks_cycles) {
+					auto           mine = act.find(n->id);
+					const bool     all  = mine == act.end() || mine->second.all;
 					for (auto& in : n->inputs) {
+						// An input the node did not ask for is absent from its inputs.
+						if (!all && std::ranges::find(mine->second.inputs, in.key) == mine->second.inputs.end()) {
+							continue;
+						}
 						value v;
 						if (auto p = local.find(in.node); p != local.end()) {
 							if (auto o = p->second.find(in.port); o != p->second.end()) {
@@ -344,6 +477,13 @@ namespace knurbs::graph {
 					}
 					return nullptr;
 				};
+				// activate() comes before the first process, and before the first one after a deactivate().
+				{
+					ref<node_instance> dropped;
+					if (n->state->claim_activation(n->instance, dropped)) {
+						dispatch(n, [](node_instance& i) { i.activate(); });
+					}
+				}
 				auto r = dispatch(
 					n,
 					[&](node_instance& instance) {
@@ -495,6 +635,28 @@ namespace knurbs::graph {
 			return result;
 		}
 
+		std::vector<diagnostic> executor_impl::disabled() const
+		{
+			ref<prepared_plan> p;
+			{
+				std::lock_guard lock(mutex_);
+				p = current_;
+			}
+			std::vector<diagnostic> result;
+			if (!p) {
+				return result;
+			}
+			// What the plan disabled (a throw while it was compiled included), then the nodes that threw while running.
+			result = p->source->disabled();
+			for (auto& [id, n] : p->nodes) {
+				std::lock_guard guard(n->state->lock);
+				if (n->state->failed) {
+					result.push_back({id, n->state->failure});
+				}
+			}
+			return result;
+		}
+
 	} // namespace detail
 
 	ref<executor> executor::create(ref<core> c, ref<instance_store> store, options opts)
@@ -531,6 +693,11 @@ namespace knurbs::graph {
 	std::vector<executor::node_timing> executor::timings() const
 	{
 		return static_cast<const detail::executor_impl*>(this)->timings();
+	}
+
+	std::vector<diagnostic> executor::disabled() const
+	{
+		return static_cast<const detail::executor_impl*>(this)->disabled();
 	}
 
 } // namespace knurbs::graph

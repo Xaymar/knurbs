@@ -39,8 +39,16 @@ namespace knurbs::graph {
 	// again. A node must not block on another node of the graph. After stop() a tick still works, on the calling
 	// thread alone (it does not throw and does not hang).
 	//
+	// Activity: at the start of a tick the executor walks back from the root and asks each node on the way for its
+	// active_inputs(); only nodes that are reached run, and an input a node did not ask for is absent from its inputs.
+	// A node whose settings have `keep-active` = true also runs on every tick of the roots it is upstream of, with its
+	// own producers, but is not passed to inputs that are not active. A node gets activate() before its first process
+	// (and the first one after a deactivate()); it gets deactivate() once no root has used it for longer than the
+	// slowest root's period, checked at tick boundaries on whichever thread ticks.
+	//
 	// Plugin code is never called with an executor lock held, and every call into a node is guarded: a node that
-	// throws is disabled, and its outputs give the fallback value.
+	// throws is disabled (logged once at level::error as "graph: node <id> (<type id>) disabled: <what>", listed by
+	// disabled()), and its outputs give the fallback value.
 	class KNURBS_API executor : public object {
 		// Only created by create().
 		executor() noexcept = default;
@@ -87,6 +95,12 @@ namespace knurbs::graph {
 
 		// The wall time of `process` per node, for the nodes that ran at least once, sorted by node ID.
 		std::vector<node_timing> timings() const;
+
+		// The nodes that do not run, with the reason: those the plan disabled (plan::disabled(), including a throw from
+		// update() or output_formats() while compiling) and those that threw while running (process, activate,
+		// active_inputs, deactivate). A node that threw is re-enabled by a plan in which its settings differ from the
+		// plan it failed under.
+		std::vector<diagnostic> disabled() const;
 	};
 
 } // namespace knurbs::graph

@@ -17,6 +17,7 @@
 #include "knurbs/graph/executor.hpp"
 #include "knurbs/graph/graph.hpp"
 #include "knurbs/graph/node.hpp"
+#include "knurbs/log.hpp"
 #include "knurbs/ref.hpp"
 
 namespace knurbs::graph::detail {
@@ -65,11 +66,31 @@ namespace knurbs::graph::detail {
 		std::int64_t       max_ns     = 0;
 		bool               failed     = false;
 		std::string        failure;
+		// The settings the node runs under: a plan with other settings (another generation) re-enables a failed node.
+		std::string   settings_json;
+		std::uint64_t settings_gen = 0;
+		// The instance that got activate() and has not got deactivate() since; empty before the first run.
+		ref<node_instance> activated_for;
+		// The latest tick time at which some root used the node.
+		timestamp last_active = 0;
 
 		void record_run(std::int64_t ns) noexcept;
-		// Records that the node threw. Only the first failure is kept. Task 10 adds logging and executor::disabled().
-		void fail(const char* what) noexcept;
+		// Records that the node threw, if `gen` is still the generation of its settings (a plan with other settings was
+		// prepared since: the failure belongs to settings that no longer apply). Only the first failure is kept.
+		// Returns true when this call disabled the node.
+		bool fail(const char* what, std::uint64_t gen) noexcept;
 		bool is_failed() const noexcept;
+		// Called when a plan is prepared: returns the generation of `json`, a new one when the settings changed, which
+		// re-enables a failed node and makes it activate() again. The instance to release outside any lock is moved to
+		// `dropped`.
+		std::uint64_t settle(std::string json, std::vector<ref<node_instance>>& dropped);
+		// Marks the node used at `t`.
+		void touch(timestamp t) noexcept;
+		// Claims the activate() call for `instance`: true when it has not been activated yet.
+		bool claim_activation(const ref<node_instance>& instance, ref<node_instance>& dropped);
+		// Claims the deactivate() call when the node was last used before `limit`: true when it is activated for
+		// `instance` and unused.
+		bool claim_deactivation(const ref<node_instance>& instance, timestamp limit, ref<node_instance>& dropped);
 	};
 
 	// Where an input's value comes from.
@@ -96,6 +117,9 @@ namespace knurbs::graph::detail {
 		ref<node_instance>          instance;
 		ref<node_runtime>           state;
 		bool                        breaks_cycles = false;
+		bool                        keep_active   = false; // the setting `keep-active`
+		std::uint64_t               settings_gen  = 0;
+		ref<log::logger>            logger;
 		std::vector<input_source>   inputs;
 		std::vector<capture_target> captures;
 	};
@@ -107,7 +131,16 @@ namespace knurbs::graph::detail {
 		std::vector<ref<exec_node>> breakers;
 		// The rest of the schedule by dependency level (plan::independent_groups): a level's nodes run concurrently.
 		std::vector<std::vector<ref<exec_node>>> levels;
+		rate                                     clock;
 	};
+
+	// What a tick asks of a node that takes part in it: the inputs it is given (all connected ones when `all`).
+	struct node_activity {
+		bool                     all = true;
+		std::vector<std::string> inputs;
+	};
+	// The nodes a tick runs, by ID.
+	using activity_map = std::map<node_id, node_activity>;
 
 	// A plan with everything a tick needs resolved up front.
 	class prepared_plan final : public object {
@@ -115,17 +148,21 @@ namespace knurbs::graph::detail {
 		ref<plan>                         source;
 		std::map<node_id, ref<exec_node>> nodes;
 		std::map<node_id, root_run>       roots;
+		// The slowest root's period plus the 1 ns that rounding of tick times can add: a node that no root used for
+		// longer is deactivated.
+		timestamp idle_limit = 1;
 	};
 
 	class executor_impl;
 
 	// One group of nodes that run concurrently: the ticking thread and the workers claim nodes one by one.
 	struct level_job {
-		const std::vector<ref<exec_node>>* nodes; // in the prepared plan, which `keep` holds
+		std::vector<ref<exec_node>>        nodes;
 		ref<prepared_plan>                 keep;
 		executor_impl*                     owner;
 		timestamp                          t;
 		const std::map<node_id, value_map>* local; // only valid until the job is complete
+		const activity_map*                act;   // likewise
 		std::vector<value_map>             results;
 
 		std::atomic<std::size_t> next{0};
@@ -142,6 +179,7 @@ namespace knurbs::graph::detail {
 		friend struct level_job;
 
 		weak<core>          core_;
+		ref<log::logger>    logger_;
 		ref<instance_store> store_;
 		options             options_;
 		std::size_t         history_;
@@ -161,7 +199,11 @@ namespace knurbs::graph::detail {
 
 		void worker_main(std::uint32_t index);
 		// Runs `nodes` (all of one level) on the workers and the calling thread, and returns their outputs.
-		std::vector<value_map> run_level(const ref<prepared_plan>& p, const std::vector<ref<exec_node>>& nodes, timestamp t, const std::map<node_id, value_map>& local);
+		std::vector<value_map> run_level(
+			const ref<prepared_plan>& p, std::vector<ref<exec_node>> nodes, timestamp t, const std::map<node_id, value_map>& local, const activity_map& act);
+
+		// The tick time before which the next scan for idle nodes is not due.
+		std::atomic<timestamp> next_idle_scan_{0};
 
 		// The values of this tick so far, by node.
 		using tick_values = std::map<node_id, value_map>;
@@ -175,7 +217,12 @@ namespace knurbs::graph::detail {
 		};
 
 		ref<prepared_plan> prepare(const ref<plan>& p);
-		value_map          evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local);
+		value_map          evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act);
+		// Walks the inputs back from the root (and from every keep-active node of the schedule) and asks each node on
+		// the way which inputs it needs this tick; no executor lock is held.
+		activity_map plan_activity(const prepared_plan& p, const root_run& run, node_id root, timestamp t);
+		// Calls deactivate() on the nodes of `p` that no root used for longer than the slowest root's period.
+		void deactivate_idle(const ref<prepared_plan>& p, timestamp t);
 		// Under mutex_: forgets the captures of `state` when they were taken for another instance than `instance`.
 		static void reconcile(node_runtime& state, const ref<node_instance>& instance, garbage& trash);
 		// Under mutex_: the inputs of a node that breaks cycles, from what was captured before `t`.
@@ -194,6 +241,7 @@ namespace knurbs::graph::detail {
 		value                    result(const endpoint& output, timestamp t) const;
 		void                     stop() noexcept;
 		std::vector<node_timing> timings() const;
+		std::vector<diagnostic>  disabled() const;
 	};
 
 } // namespace knurbs::graph::detail
