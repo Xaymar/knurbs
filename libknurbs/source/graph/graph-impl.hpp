@@ -108,6 +108,7 @@ namespace knurbs::graph::detail {
 		ref<core>   lock_core() const;
 		node_state  make_node(std::string_view type_id, ref<data> settings) const;
 		void        insert_node(node_state n);
+		node_state  load_node(const node_record& file) const;
 		node_state& node(node_id id);
 		const node_state& node(node_id id) const;
 
@@ -133,7 +134,20 @@ namespace knurbs::graph::detail {
 		graph_impl(weak<core> c, ref<knurbs::graph::domain> d);
 
 		node_id add_node(std::string_view type_id, ref<data> settings);
-		void    remove_node(node_id id);
+		// For from_data only, on a graph nobody else has yet: adds the node of a graph file with the IDs of the file (of the
+		// node, its slots and its pins), the settings migrated if its type is newer than the file's. A node whose type is not
+		// registered (or newer than the registered one, or that throws while being asked for its ports) becomes a missing
+		// node that keeps what the file says: slots and pins included. Pins of ports the type no longer has are dropped,
+		// pins the file lacks are made. Throws error::invalid_argument for a node of another domain, an ID that is used
+		// already, and slots of a group the type does not have or beyond its maximum.
+		void add_node_with_id(const node_record& file);
+		// For from_data only, after every node was added: adds the wires and publications of a graph file, in order. Those
+		// that name a pin dropped by add_node_with_id are left out. The directions of the pins of missing nodes follow from
+		// their wires and publications. Throws error::invalid_argument for a wire that does not run from an output to an
+		// input, a second wire into one input, wires whose types disagree (or need a bridge), and a publication of an input
+		// or with an invalid or repeated name.
+		void load_links(const std::vector<wire_record>& wires, const std::vector<published_record>& published);
+		void remove_node(node_id id);
 		void    set_settings(node_id id, ref<data> settings);
 
 		std::uint32_t slot_count(node_id id, std::string_view group) const;

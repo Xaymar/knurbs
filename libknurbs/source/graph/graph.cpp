@@ -1,7 +1,12 @@
 #include "graph-impl.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <map>
+#include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "knurbs/error.hpp"
 #include "knurbs/naming.hpp"
@@ -442,9 +447,8 @@ namespace knurbs::graph {
 			t.port = e.port;
 
 			if (n.missing) {
-				for (pin_id id : n.single_pins) {
-					const pin_state& p = n.pins.at(id);
-					if (p.port == e.port) {
+				for (const auto& [id, p] : n.pins) {
+					if (key_of(n, p) == e.port) {
 						t.pin    = id;
 						t.output = p.output;
 					}
@@ -757,6 +761,9 @@ namespace knurbs::graph {
 			node_state&       n     = node(id);
 			group_state&      gs    = variadic(n, group);
 			const port_group* g     = decl_group(n, group);
+			if (!g) {
+				throw error::invalid_argument("graph: the type of " + id.to_string() + " is missing, so its slots can't change");
+			}
 			const auto        count = static_cast<std::uint32_t>(gs.slots.size());
 			const std::uint32_t pos = at.value_or(count);
 			if (pos > count) {
@@ -776,6 +783,9 @@ namespace knurbs::graph {
 			node_state&       n  = node(id);
 			group_state&      gs = variadic(n, group);
 			const port_group* g  = decl_group(n, group);
+			if (!g) {
+				throw error::invalid_argument("graph: the type of " + id.to_string() + " is missing, so its slots can't change");
+			}
 			if (slot >= gs.slots.size()) {
 				throw error::out_of_range("graph: no slot " + std::to_string(slot) + " in " + std::string(group));
 			}
@@ -828,6 +838,241 @@ namespace knurbs::graph {
 				throw error::out_of_range("graph: no slot " + std::to_string(slot) + " in " + std::string(group));
 			}
 			gs.slots[slot].settings = std::move(settings);
+			bump();
+		}
+
+		// --- loading ---
+
+		node_state graph_impl::load_node(const node_record& file) const
+		{
+			if (!naming::is_valid_type_id(file.type_id)) {
+				throw error::invalid_argument("graph file: invalid type ID: " + file.type_id);
+			}
+			node_state n;
+			n.id           = file.id;
+			n.type_id      = file.type_id;
+			n.type_version = file.type_version;
+			n.settings     = copy_or_empty(file.settings);
+
+			// The type, if it is there and can take the file's settings; plugin code runs here, outside the lock.
+			auto               t  = lock_core()->registry().find(file.type_id);
+			ref<node_type>     type;
+			ref<data>          settings;
+			port_set           ports;
+			if (t) {
+				auto* nt = dynamic_cast<node_type*>(t.get());
+				if (!nt) {
+					throw error::invalid_argument("graph file: not a node type: " + file.type_id);
+				}
+				if (!nt->domain().empty() && nt->domain() != domain_id_) {
+					throw error::invalid_argument("graph file: node type " + file.type_id + " is of domain " + std::string(nt->domain())
+						+ ", not " + domain_id_);
+				}
+				if (nt->version() >= file.type_version) {
+					try {
+						settings = copy_or_empty(file.settings);
+						if (nt->version() > file.type_version) {
+							nt->migrate(*settings, file.type_version);
+						}
+						ports = nt->ports(*settings);
+						type  = ref<node_type>::retain(nt);
+					} catch (const std::exception&) {
+						type = {};
+					}
+				}
+			}
+
+			// The slots of the file by group, in file order.
+			std::map<std::string, std::vector<const slot_record*>, std::less<>> file_slots;
+			std::map<slot_id, const slot_record*>                                slot_of;
+			for (const slot_record& s : file.slots) {
+				file_slots[s.group].push_back(&s);
+				slot_of.emplace(s.id, &s);
+			}
+
+			if (!type) {
+				n.missing = true;
+				for (const slot_record& s : file.slots) {
+					auto g = std::ranges::find_if(n.groups, [&](const group_state& x) { return x.name == s.group; });
+					if (g == n.groups.end()) {
+						n.groups.push_back({s.group, {}});
+						g = std::prev(n.groups.end());
+					}
+					g->slots.push_back({s.id, copy_or_empty(s.settings), {}});
+				}
+				for (const pin_record& p : file.pins) {
+					pin_state state{p.id, {}, p.port, false, !p.slot.is_nil(), p.slot, {}};
+					if (state.in_slot) {
+						state.group = slot_of.at(p.slot)->group;
+						for (group_state& g : n.groups) {
+							for (slot_state& s : g.slots) {
+								if (s.id == p.slot) {
+									s.pins.push_back(p.id);
+								}
+							}
+						}
+					} else {
+						n.single_pins.push_back(p.id);
+					}
+					n.pins.emplace(p.id, std::move(state));
+				}
+				return n;
+			}
+
+			n.type     = std::move(type);
+			n.settings = std::move(settings);
+			n.ports    = std::move(ports);
+			n.type_version = n.type->version();
+
+			// File pins are taken by port name (and slot), in the order the type lists its ports; whatever the file lacks is
+			// made, and whatever the type does not list is dropped.
+			std::vector<bool> used(file.pins.size(), false);
+			auto              take = [&](std::string_view port, const slot_id& slot) -> pin_id {
+                for (std::size_t i = 0; i < file.pins.size(); ++i) {
+                    if (!used[i] && file.pins[i].port == port && file.pins[i].slot == slot) {
+                        used[i] = true;
+                        return file.pins[i].id;
+                    }
+                }
+                return uuid::generate();
+			};
+
+			for (const auto& [group, slots] : file_slots) {
+				const port_group* g = decl_group(n, group);
+				if (!g || g->count != arity::variadic) {
+					throw error::invalid_argument("graph file: node " + file.id.to_string() + " has slots of the group " + group
+						+ ", which " + file.type_id + " does not have");
+				}
+				if (g->max != 0 && slots.size() > g->max) {
+					throw error::invalid_argument("graph file: node " + file.id.to_string() + " has " + std::to_string(slots.size())
+						+ " slots of " + group + ", more than " + std::to_string(g->max));
+				}
+			}
+			for (const port_group& g : n.ports.groups) {
+				if (g.count == arity::single) {
+					for (bool output : {false, true}) {
+						for (const port_decl& d : output ? g.outputs : g.inputs) {
+							pin_state p{take(d.name, slot_id()), g.name, d.name, output, false, {}, d.type};
+							n.single_pins.push_back(p.id);
+							n.pins.emplace(p.id, std::move(p));
+						}
+					}
+					continue;
+				}
+				group_state gs{g.name, {}};
+				auto        found = file_slots.find(g.name);
+				std::size_t known = found == file_slots.end() ? 0 : found->second.size();
+				for (std::size_t i = 0; i < std::max<std::size_t>(known, g.min); ++i) {
+					slot_state s{i < known ? found->second[i]->id : uuid::generate(), i < known ? copy_or_empty(found->second[i]->settings) : data::create(), {}};
+					for (bool output : {false, true}) {
+						for (const port_decl& d : output ? g.outputs : g.inputs) {
+							pin_state p{take(d.name, s.id), g.name, d.name, output, true, s.id, d.type};
+							s.pins.push_back(p.id);
+							n.pins.emplace(p.id, std::move(p));
+						}
+					}
+					gs.slots.push_back(std::move(s));
+				}
+				n.groups.push_back(std::move(gs));
+			}
+			return n;
+		}
+
+		void graph_impl::add_node_with_id(const node_record& file)
+		{
+			node_state n = load_node(file);
+			std::lock_guard guard(mutex_);
+			auto claimed = [&](const uuid& id) { return state_.nodes.contains(id) || state_.pin_owner.contains(id); };
+			if (claimed(n.id) || std::ranges::any_of(n.pins, [&](const auto& p) { return state_.pin_owner.contains(p.first); })) {
+				throw error::invalid_argument("graph file: node " + n.id.to_string() + " reuses an ID");
+			}
+			node_id id = n.id;
+			for (const auto& [pin, p] : n.pins) {
+				state_.pin_owner[pin] = id;
+			}
+			state_.nodes.emplace(id, std::move(n));
+			state_.order.push_back(id);
+			bump();
+		}
+
+		void graph_impl::load_links(const std::vector<wire_record>& wires, const std::vector<published_record>& published)
+		{
+			std::lock_guard guard(mutex_);
+
+			// The direction the file gives each pin of a missing node, by the way it is used.
+			std::map<pin_id, bool> given;
+			auto                   direct = [&](pin_id pin, bool output, const char* what) {
+                node_state& owner = state_.nodes.at(state_.pin_owner.at(pin));
+                pin_state&  p     = owner.pins.at(pin);
+                if (owner.missing) {
+                    auto [it, fresh] = given.emplace(pin, output);
+                    if (!fresh && it->second != output) {
+                        throw error::invalid_argument("graph file: pin " + pin.to_string() + " is used as both an output and an input");
+                    }
+                    p.output = output;
+                } else if (p.output != output) {
+                    throw error::invalid_argument(
+                        std::string("graph file: ") + what + " " + pin.to_string() + " is " + (p.output ? "an output" : "an input"));
+                }
+			};
+
+			std::vector<wire_record> kept;
+			std::set<pin_id>         wired;
+			for (const wire_record& w : wires) {
+				if (!state_.pin_owner.contains(w.from) || !state_.pin_owner.contains(w.to)) {
+					continue; // the pin was dropped with a port the type no longer has
+				}
+				direct(w.from, true, "wire from");
+				direct(w.to, false, "wire to");
+				if (!wired.insert(w.to).second) {
+					throw error::invalid_argument("graph file: pin " + w.to.to_string() + " has more than one wire");
+				}
+				kept.push_back(w);
+			}
+
+			// Binding a type variable can make a wire checkable that was not before, so go round until all are.
+			std::vector<bool> done(kept.size(), false);
+			for (std::size_t left = kept.size(); left > 0;) {
+				std::string  last;
+				std::size_t  before = left;
+				for (std::size_t i = 0; i < kept.size(); ++i) {
+					if (done[i]) {
+						continue;
+					}
+					const wire_record& w    = kept[i];
+					node_state&        from = state_.nodes.at(state_.pin_owner.at(w.from));
+					node_state&        to   = state_.nodes.at(state_.pin_owner.at(w.to));
+					try {
+						unify_plan plan = unify(*domain_, from, from.pins.at(w.from).type, to, to.pins.at(w.to).type);
+						if (plan.bridge) {
+							throw error::invalid_argument("type mismatch: needs a bridge");
+						}
+						apply(state_, plan);
+						done[i] = true;
+						--left;
+					} catch (const error::invalid_argument& e) {
+						last = "graph file: wire " + w.from.to_string() + " to " + w.to.to_string() + ": " + e.what();
+					}
+				}
+				if (left == before) {
+					throw error::invalid_argument(last);
+				}
+			}
+			state_.wires = std::move(kept);
+
+			for (const published_record& p : published) {
+				if (!naming::is_valid_key(p.name)) {
+					throw error::invalid_argument("graph file: invalid published name: " + p.name);
+				}
+				if (std::ranges::any_of(state_.published, [&](const published_record& r) { return r.name == p.name; })) {
+					throw error::invalid_argument("graph file: published twice: " + p.name);
+				}
+				if (!state_.pin_owner.contains(p.output)) {
+					continue;
+				}
+				direct(p.output, true, "published pin");
+				state_.published.push_back(p);
+			}
 			bump();
 		}
 

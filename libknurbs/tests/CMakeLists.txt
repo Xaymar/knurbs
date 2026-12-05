@@ -81,6 +81,7 @@ knurbs_add_test(test_graph_executor)
 knurbs_add_test(test_graph_parallel)
 knurbs_add_test(test_graph_activity)
 knurbs_add_test(test_graph_swap)
+knurbs_add_test(test_graph_file)
 knurbs_add_test(test_locale)
 # The test data is addressed by absolute path, not relative to the working directory
 target_compile_definitions(test_locale PRIVATE KNURBS_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
