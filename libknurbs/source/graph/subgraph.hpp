@@ -77,10 +77,14 @@ namespace knurbs::graph::detail {
 	ref<snapshot> make_snapshot(const snapshot& like, graph_parts parts);
 
 	// Unrolls every repeat node of `snap` (see the node type `com.xaymar.knurbs.graph.repeat`) into copies of its
-	// subgraph, and returns the snapshot of the result; empty when `snap` has no repeat node. Throws
+	// subgraph, and replaces every template node (see template_node_type_id) that `options.templates` can resolve with
+	// the inside of its template, until neither is left (a template may hold repeat groups, and a repeat group's
+	// subgraph may use templates). Returns the snapshot of the result; empty when nothing was expanded. A template
+	// node that cannot be resolved stays. Throws
 	// error::invalid_argument for a repeat node with malformed settings, a count outside 1 to
-	// `options.max_repeat_count`, or when the nodes of the result would exceed `options.max_steps`; the message names
-	// the repeat node.
+	// `options.max_repeat_count`, a template that is malformed or contains itself (the message lists the template IDs
+	// of the cycle), or when the nodes of the result would exceed `options.max_steps`; the message names the repeat
+	// or template node.
 	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options);
 
 } // namespace knurbs::graph::detail

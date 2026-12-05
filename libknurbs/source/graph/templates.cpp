@@ -11,6 +11,8 @@
 #include "knurbs/core.hpp"
 #include "knurbs/error.hpp"
 #include "knurbs/log.hpp"
+#include "graph-parse.hpp"
+#include "templates-impl.hpp"
 
 namespace knurbs::graph {
 
@@ -29,6 +31,15 @@ namespace knurbs::graph {
 
 			public:
 			explicit template_library_impl(weak<core> c) : core_(std::move(c)) {}
+
+			ref<graph> open(const data& file) const
+			{
+				auto c = core_.lock();
+				if (!c) {
+					throw error::core_gone("the core of the template library is gone");
+				}
+				return from_data(std::move(c), file);
+			}
 
 			void add_directory(const std::filesystem::path& directory)
 			{
@@ -170,6 +181,167 @@ namespace knurbs::graph {
 	ref<data> template_library::newest_compatible(std::string_view id, std::string_view signature) const
 	{
 		return static_cast<const detail::template_library_impl*>(this)->newest_compatible(id, signature);
+	}
+
+	namespace detail {
+
+		std::vector<template_port> read_template_ports(const data& settings)
+		{
+			std::vector<template_port> result;
+			for (auto& e : read_array(settings, "template-ports", "template node")) {
+				const std::string what      = "template node template-ports";
+				auto              direction = read_string(*e, "direction", what);
+				if (direction != "input" && direction != "output") {
+					bad(what, "direction " + direction + " is neither input nor output");
+				}
+				result.push_back({read_string(*e, "name", what), direction == "output", read_string(*e, "type", what)});
+			}
+			return result;
+		}
+
+		template_use read_template_use(const data& settings)
+		{
+			template_use use;
+			try {
+				use.id        = settings.has("template-id") ? settings.get_string("template-id") : std::string();
+				use.signature = settings.has("template-signature") ? settings.get_string("template-signature") : std::string();
+				if (settings.has("template-version")) {
+					auto v = settings.get_int("template-version");
+					use.version = v < 0 || v > UINT32_MAX ? 0 : static_cast<std::uint32_t>(v);
+				}
+			} catch (const error::exception&) {
+				// A wrongly typed setting reads as missing.
+			}
+			return use;
+		}
+
+		resolved_template resolve_template(const ref<template_library>& library, const data& settings)
+		{
+			if (!library) {
+				return {};
+			}
+			template_use use = read_template_use(settings);
+
+			auto ports_match = [&](const template_header& header) {
+				std::vector<template_port> saved;
+				try {
+					saved = read_template_ports(settings);
+				} catch (const error::invalid_argument&) {
+					return false;
+				}
+				std::vector<template_port> found;
+				for (auto& p : header.inputs) {
+					found.push_back({p.name, false, p.type});
+				}
+				for (auto& p : header.outputs) {
+					found.push_back({p.name, true, p.type});
+				}
+				auto key = [](const template_port& a, const template_port& b) {
+					return std::tie(a.output, a.name) < std::tie(b.output, b.name);
+				};
+				std::ranges::sort(saved, key);
+				std::ranges::sort(found, key);
+				return saved == found;
+			};
+
+			if (!use.signature.empty()) {
+				if (auto file = library->newest_compatible(use.id, use.signature)) {
+					template_header header = read_header(*file);
+					if (ports_match(header)) {
+						return {file, std::move(header)};
+					}
+				}
+			}
+			if (auto file = library->find(use.id, use.version)) {
+				return {file, read_header(*file)};
+			}
+			return {};
+		}
+
+		// Copies the value of `key` of `from` to `to`, whatever its type.
+		bool copy_value(const data& from, std::string_view from_key, data& to, std::string_view key)
+		{
+			if (!from.has(from_key)) {
+				return false;
+			}
+			try {
+				to.set_bool(key, from.get_bool(from_key));
+			} catch (const error::invalid_argument&) {
+				try {
+					to.set_int(key, from.get_int(from_key));
+				} catch (const error::invalid_argument&) {
+					try {
+						to.set_double(key, from.get_double(from_key));
+					} catch (const error::invalid_argument&) {
+						try {
+							to.set_string(key, from.get_string(from_key));
+						} catch (const error::invalid_argument&) {
+							try {
+								to.set_object(key, from.get_object(from_key)->clone());
+							} catch (const error::invalid_argument&) {
+								auto copy  = data_array::create();
+								auto array = from.get_array(from_key);
+								for (std::size_t i = 0; i < array->size(); ++i) {
+									copy->push_back(array->at(i)->clone());
+								}
+								to.set_array(key, copy);
+							}
+						}
+					}
+				}
+			}
+			return true;
+		}
+
+		ref<graph> open_template(const template_library& library, const data& file)
+		{
+			return static_cast<const template_library_impl&>(library).open(file);
+		}
+
+	} // namespace detail
+
+	namespace {
+
+		ref<data_array> ports_array(const template_header& header)
+		{
+			auto array = data_array::create();
+			for (bool output : {false, true}) {
+				for (auto& p : output ? header.outputs : header.inputs) {
+					auto d = data::create();
+					d->set_string("name", p.name);
+					d->set_string("direction", output ? "output" : "input");
+					d->set_string("type", p.type);
+					array->push_back(d);
+				}
+			}
+			return array;
+		}
+
+	} // namespace
+
+	ref<data> template_node_settings(const template_header& header)
+	{
+		auto settings = data::create();
+		settings->set_string("template-id", header.id);
+		settings->set_int("template-version", header.version);
+		settings->set_string("template-signature", signature(header));
+		settings->set_array("template-ports", ports_array(header));
+		return settings;
+	}
+
+	ref<data> template_node_settings(const data& file)
+	{
+		template_header header   = read_header(file);
+		auto            settings = template_node_settings(header);
+		// The default of a parameter is what the template has for it now.
+		for (auto& p : header.parameters) {
+			for (auto& n : detail::read_array(file, "nodes", "graph file")) {
+				if (detail::read_string(*n, "id", "graph node") == p.node.to_string() && n->has("settings")) {
+					detail::copy_value(*n->get_object("settings"), p.key, *settings, p.name);
+				}
+			}
+		}
+		return settings;
 	}
 
 } // namespace knurbs::graph

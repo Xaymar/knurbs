@@ -3,6 +3,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "knurbs/core.hpp"
@@ -33,16 +34,52 @@ namespace {
 	constexpr const char* sink_id   = "com.example.fake.sink";
 
 	struct fixture {
-		ref<core>              c = core::create(core::options{"config", "cache"});
-		ref<template_library>  lib;
-		ref<instance_store>    store = instance_store::create();
-		ref<graph>             g;
+		ref<core>             c = core::create(core::options{"config", "cache"});
+		ref<template_library> lib;
+		ref<instance_store>   store = instance_store::create();
+		ref<graph>            g;
+		ref<executor>         exec;
 
 		fixture()
 		{
 			register_fakes(*c);
-			lib = template_library::create(c);
-			g   = graph::create(c, fakes_detail::pipeline_id);
+			lib  = template_library::create(c);
+			g    = graph::create(c, fakes_detail::pipeline_id);
+			exec = executor::create(c, store, {});
+		}
+
+		compile_options options() const
+		{
+			compile_options o;
+			o.templates = lib;
+			return o;
+		}
+
+		ref<plan> compile_now()
+		{
+			return compile(*g->snapshot(), c->registry(), *store, options());
+		}
+
+		// source -> template node -> sink, in `g`. Returns the template node.
+		node_id between(const ref<data>& settings, node_id& src, node_id& snk)
+		{
+			src          = g->add_node(source_id, data::create());
+			snk          = g->add_node(sink_id, data::create());
+			auto tpl     = g->add_node(template_node_type_id, settings);
+			g->connect({src, "out"}, {tpl, "in"});
+			g->connect({tpl, "out"}, {snk, "in"});
+			return tpl;
+		}
+
+		// What the sink sees on its first tick.
+		int first_tick(const ref<plan>& p, node_id snk)
+		{
+			assert_true(p->disabled().empty());
+			exec->set_plan(p);
+			exec->tick(snk, 0);
+			auto& r = *dynamic_cast<fake_sink&>(*c->registry().find(sink_id)).record;
+			std::lock_guard guard(r.lock);
+			return r.entries.at(0).second;
 		}
 
 		ref<graph> pipeline()
@@ -166,12 +203,259 @@ static void test_library_add_directory(void**)
 	fs::remove_all(dir);
 }
 
+static void test_template_expands(void**)
+{
+	fixture f;
+	auto    file = plus(f, "com.example.plus-two", 1, 1, 1);
+	f.lib->add(file);
+	node_id src, snk;
+	auto    tpl = f.between(template_node_settings(*file), src, snk);
+
+	auto p = f.compile_now();
+	// The template node is gone; its two nodes, with derived IDs, sit between the source and the sink.
+	auto order = p->order();
+	assert_int_equal(order.size(), 4);
+	assert_true(std::ranges::find(order, tpl) == order.end());
+	assert_int_equal(f.first_tick(p, snk), 1 + 2);
+}
+
+static void test_parameter_override(void**)
+{
+	fixture f;
+	auto    file = plus(f, "com.example.plus-two", 1, 1, 1, true);
+	f.lib->add(file);
+	auto settings = template_node_settings(*file);
+	// The default is the template's own value.
+	assert_int_equal(settings->get_int("amount"), 1);
+	settings->set_int("amount", 5);
+	node_id src, snk;
+	f.between(settings, src, snk);
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 5 + 1);
+}
+
+static void test_derived_ids(void**)
+{
+	fixture f;
+	auto    file = plus(f, "com.example.plus-two", 1, 1, 1);
+	f.lib->add(file);
+	node_id src, snk;
+	auto    tpl = f.between(template_node_settings(*file), src, snk);
+	auto    p   = f.compile_now();
+
+	auto nodes = file->get_array("nodes");
+	auto order = p->order();
+	for (std::size_t i = 0; i < nodes->size(); ++i) {
+		auto inner = nodes->at(i)->get_string("id");
+		assert_true(std::ranges::find(order, uuid::derive(tpl, inner)) != order.end());
+	}
+}
+
+static void test_newer_compatible_version_used(void**)
+{
+	fixture f;
+	auto    v1 = plus(f, "com.example.plus", 1, 1, 1); // +2
+	auto    v2 = plus(f, "com.example.plus", 2, 1, 3); // +4
+	f.lib->add(v1);
+	node_id src, snk;
+	f.between(template_node_settings(*v1), src, snk); // saved with v1
+	f.lib->add(v2);
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 4);
+}
+
+static void test_incompatible_version_keeps_saved(void**)
+{
+	fixture f;
+	auto    v1 = plus(f, "com.example.plus", 1, 1, 1);
+	// v2 has an extra input.
+	auto v2 = f.make_file("com.example.plus", 2, [&](graph& g, template_header& h) {
+		auto first  = f.add_with(g, 1);
+		auto second = f.add_with(g, 10);
+		auto extra  = f.add_with(g, 0);
+		g.connect({first, "out"}, {second, "in"});
+		h.inputs  = {port_of("in", g.pin({first, "in"})), port_of("extra", g.pin({extra, "in"}))};
+		h.outputs = {port_of("out", g.pin({second, "out"}))};
+	});
+	f.lib->add(v1);
+	f.lib->add(v2);
+	node_id src, snk;
+	f.between(template_node_settings(*v1), src, snk);
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 2);
+}
+
+static void test_saved_version_used_when_newest_is_gone(void**)
+{
+	fixture f;
+	auto    v1 = plus(f, "com.example.plus", 1, 1, 1);
+	f.lib->add(v1);
+	node_id src, snk;
+	f.between(template_node_settings(*v1), src, snk);
+	// Only another signature of the template is installed under v2, v1 stays installed.
+	f.lib->add(plus(f, "com.example.plus", 2, 1, 1, true));
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 2);
+}
+
+static void test_missing_template_disabled_keeps_wires(void**)
+{
+	fixture f;
+	auto    file = plus(f, "com.example.plus", 3, 1, 1); // not added to the library
+	node_id src, snk;
+	auto    tpl = f.between(template_node_settings(*file), src, snk);
+
+	auto p = f.compile_now();
+	auto it = std::ranges::find_if(p->disabled(), [&](const diagnostic& d) { return d.node == tpl; });
+	assert_true(it != p->disabled().end());
+	assert_string_equal(it->message.c_str(), "missing template com.example.plus 3");
+	// The wires stay.
+	assert_int_equal(p->wires().size(), 2);
+	assert_true(std::ranges::any_of(p->wires(), [&](const wire_info& w) { return w.from.node == src && w.to.node == tpl; }));
+	assert_true(std::ranges::any_of(p->wires(), [&](const wire_info& w) { return w.from.node == tpl && w.to.node == snk; }));
+
+	// No library at all is the same.
+	compile_options none;
+	auto            q = compile(*f.g->snapshot(), f.c->registry(), *f.store, none);
+	assert_true(std::ranges::any_of(q->disabled(), [&](const diagnostic& d) { return d.node == tpl; }));
+
+	// A file round trip changes nothing.
+	auto before = to_data(*f.g->snapshot());
+	auto again  = from_data(f.c, *data::from_json(before->to_json()));
+	assert_string_equal(to_data(*again->snapshot())->to_json().c_str(), before->to_json().c_str());
+
+	// The template turning up enables the node.
+	f.lib->add(file);
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 2);
+}
+
+static void test_nested_templates(void**)
+{
+	fixture f;
+	auto    inner = plus(f, "com.example.inner", 1, 1, 1);
+	f.lib->add(inner);
+	// outer: in -> inner -> add(10) -> out
+	auto outer = f.make_file("com.example.outer", 1, [&](graph& g, template_header& h) {
+		auto use = g.add_node(template_node_type_id, template_node_settings(*inner));
+		auto add = f.add_with(g, 10);
+		g.connect({use, "out"}, {add, "in"});
+		h.inputs  = {port_of("in", g.pin({use, "in"}))};
+		h.outputs = {port_of("out", g.pin({add, "out"}))};
+	});
+	f.lib->add(outer);
+	node_id src, snk;
+	f.between(template_node_settings(*outer), src, snk);
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 2 + 10);
+}
+
+static void test_nested_template_cycle_rejected(void**)
+{
+	fixture f;
+	auto    uses = [&](const std::string& id) {
+        template_header h;
+        h.id      = id;
+        h.inputs  = {{"in", "video-cpu", {}}};
+        h.outputs = {{"out", "video-cpu", {}}};
+        return template_node_settings(h);
+	};
+	auto make = [&](const std::string& id, const std::string& other) {
+		return f.make_file(id, 1, [&](graph& g, template_header& h) {
+			auto use  = g.add_node(template_node_type_id, uses(other));
+			h.inputs  = {port_of("in", g.pin({use, "in"}))};
+			h.outputs = {port_of("out", g.pin({use, "out"}))};
+		});
+	};
+	f.lib->add(make("com.example.a", "com.example.b"));
+	f.lib->add(make("com.example.b", "com.example.a"));
+
+	node_id src, snk;
+	f.between(uses("com.example.a"), src, snk);
+	try {
+		f.compile_now();
+		fail_msg("a template cycle compiled");
+	} catch (const knurbs::error::invalid_argument& e) {
+		std::string what = e.what();
+		assert_true(what.find("com.example.a") != std::string::npos);
+		assert_true(what.find("com.example.b") != std::string::npos);
+	}
+}
+
+static void test_template_with_repeat_inside(void**)
+{
+	fixture f;
+	// A template whose inside is a repeat group of three adds, and a repeat whose inner graph uses a template.
+	auto inner_file = plus(f, "com.example.inner", 1, 1, 1);
+	f.lib->add(inner_file);
+	auto repeat_settings = [&](const ref<data>& node_settings) {
+		auto graph = data::create();
+		auto nodes = data_array::create();
+		auto n     = data::create();
+		auto in    = uuid::generate();
+		auto out   = uuid::generate();
+		n->set_string("id", uuid::generate().to_string());
+		n->set_string("type", template_node_type_id);
+		n->set_object("settings", node_settings);
+		auto pins = data_array::create();
+		for (auto& [id, key, output] : {std::tuple{in, "in", false}, std::tuple{out, "out", true}}) {
+			auto pd = data::create();
+			pd->set_string("id", id.to_string());
+			pd->set_string("key", key);
+			pd->set_bool("output", output);
+			pins->push_back(pd);
+		}
+		n->set_array("pins", pins);
+		nodes->push_back(n);
+		graph->set_array("nodes", nodes);
+		graph->set_array("wires", data_array::create());
+
+		auto s = data::create();
+		s->set_int("count", 3);
+		s->set_object("graph", graph);
+		auto carried = data_array::create();
+		auto c       = data::create();
+		c->set_string("name", "v");
+		c->set_string("input-pin", in.to_string());
+		c->set_string("output-pin", out.to_string());
+		c->set_string("type", "video-cpu");
+		carried->push_back(c);
+		s->set_array("carried", carried);
+		return s;
+	};
+	auto src = f.g->add_node(source_id, data::create());
+	auto snk = f.g->add_node(sink_id, data::create());
+	auto rep = f.g->add_node("com.xaymar.knurbs.graph.repeat", repeat_settings(template_node_settings(*inner_file)));
+	f.g->connect({src, "out"}, {rep, "v"});
+	f.g->connect({rep, "v"}, {snk, "in"});
+	assert_int_equal(f.first_tick(f.compile_now(), snk), 1 + 3 * 2);
+}
+
+static void test_steps_limit_counts_templates(void**)
+{
+	fixture f;
+	auto    file = plus(f, "com.example.plus", 1, 1, 1);
+	f.lib->add(file);
+	node_id src, snk;
+	f.between(template_node_settings(*file), src, snk);
+	auto o      = f.options();
+	o.max_steps = 3; // source, sink and two nodes of the template
+	KNURBS_ASSERT_THROWS(compile(*f.g->snapshot(), f.c->registry(), *f.store, o), knurbs::error::invalid_argument);
+	o.max_steps = 4;
+	assert_true(compile(*f.g->snapshot(), f.c->registry(), *f.store, o)->disabled().empty());
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_signature),
 		cmocka_unit_test(test_library_find_and_newest_compatible),
 		cmocka_unit_test(test_library_add_directory),
+		cmocka_unit_test(test_template_expands),
+		cmocka_unit_test(test_parameter_override),
+		cmocka_unit_test(test_derived_ids),
+		cmocka_unit_test(test_newer_compatible_version_used),
+		cmocka_unit_test(test_incompatible_version_keeps_saved),
+		cmocka_unit_test(test_saved_version_used_when_newest_is_gone),
+		cmocka_unit_test(test_missing_template_disabled_keeps_wires),
+		cmocka_unit_test(test_nested_templates),
+		cmocka_unit_test(test_nested_template_cycle_rejected),
+		cmocka_unit_test(test_template_with_repeat_inside),
+		cmocka_unit_test(test_steps_limit_counts_templates),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

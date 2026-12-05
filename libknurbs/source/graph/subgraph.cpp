@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -11,6 +12,7 @@
 #include "graph-parse.hpp"
 #include "knurbs/error.hpp"
 #include "knurbs/uuid.hpp"
+#include "templates-impl.hpp"
 
 namespace knurbs::graph::detail {
 
@@ -211,6 +213,104 @@ namespace knurbs::graph::detail {
 			}
 		};
 
+		// Expands a template node into the inside of its template: the nodes of the template's graph with IDs derived from
+		// the template node's.
+		class template_expander {
+			const compile_options&   options_;
+			const node_record&       node_;
+			const resolved_template& resolved_;
+			std::string_view         domain_;
+
+			[[noreturn]] void fail(const std::string& why) const
+			{
+				throw error::invalid_argument("template " + resolved_.header.id + " (node " + node_.id.to_string() + "): " + why);
+			}
+
+			uuid derived(const uuid& inner) const
+			{
+				return uuid::derive(node_.id, inner.to_string());
+			}
+
+			const pin_record* pin_of_node(std::string_view key, bool output) const
+			{
+				for (auto& p : node_.pins) {
+					if (p.output == output && p.key == key) {
+						return &p;
+					}
+				}
+				return nullptr;
+			}
+
+			node_record copy_node(const node_record& n) const
+			{
+				node_record r = n;
+				r.id          = derived(n.id);
+				r.settings    = n.settings->clone();
+				for (auto& s : r.slots) {
+					s.id       = derived(s.id);
+					s.settings = s.settings->clone();
+				}
+				for (auto& p : r.pins) {
+					p.id = derived(p.id);
+					if (!p.slot.is_nil()) {
+						p.slot = derived(p.slot);
+					}
+				}
+				return r;
+			}
+
+			public:
+			template_expander(const compile_options& options, const node_record& node, const resolved_template& resolved, std::string_view domain)
+				: options_(options), node_(node), resolved_(resolved), domain_(domain)
+			{}
+
+			// `total` is the number of nodes the graph has now, this one included.
+			expansion expand(std::size_t total) const
+			{
+				ref<snapshot> inside;
+				try {
+					inside = open_template(*options_.templates, *resolved_.file)->snapshot();
+				} catch (const error::exception& e) {
+					fail(e.what());
+				}
+				if (inside->domain() != domain_) {
+					fail("is for the domain " + std::string(inside->domain()) + ", not " + std::string(domain_));
+				}
+				if (total - 1 + inside->nodes().size() > options_.max_steps) {
+					fail("expands to " + std::to_string(total - 1 + inside->nodes().size()) + " nodes, more than "
+						 + std::to_string(options_.max_steps));
+				}
+
+				expansion result;
+				for (auto& n : inside->nodes()) {
+					result.nodes.push_back(copy_node(n));
+				}
+				for (auto& w : inside->wires()) {
+					result.wires.push_back({derived(w.from), derived(w.to)});
+				}
+				for (auto& p : resolved_.header.parameters) {
+					if (!node_.settings->has(p.name)) {
+						continue;
+					}
+					auto target = std::ranges::find(result.nodes, derived(p.node), &node_record::id);
+					if (target != result.nodes.end()) {
+						copy_value(*node_.settings, p.name, *target->settings, p.key);
+					}
+				}
+				for (auto& p : resolved_.header.inputs) {
+					if (auto* outer = pin_of_node(p.name, false)) {
+						result.inputs[outer->id].push_back(derived(p.target));
+					}
+				}
+				for (auto& p : resolved_.header.outputs) {
+					if (auto* outer = pin_of_node(p.name, true)) {
+						result.outputs[outer->id] = derived(p.target);
+					}
+				}
+				return result;
+			}
+		};
+
 	} // namespace
 
 	subgraph parse_subgraph(const data& graph)
@@ -318,19 +418,59 @@ namespace knurbs::graph::detail {
 
 	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options)
 	{
-		auto is_repeat = [](const node_record& n) { return !n.missing && n.type_id == repeat_type_id; };
-		if (!std::ranges::any_of(snap.nodes(), is_repeat)) {
+		auto is_repeat   = [](const node_record& n) { return !n.missing && n.type_id == repeat_type_id; };
+		auto is_template = [](const node_record& n) { return !n.missing && n.type_id == template_node_type_id; };
+		if (!std::ranges::any_of(snap.nodes(), [&](const node_record& n) { return is_repeat(n) || is_template(n); })) {
 			return {};
 		}
 
 		graph_parts g{snap.nodes(), snap.wires(), snap.published()};
+
+		// Repeat groups and templates nest, so go on until none is left that can be expanded. The templates a node is
+		// inside of (outermost first) tell a template that contains itself.
+		std::map<node_id, std::vector<std::string>> inside;
+		std::set<node_id>                           unresolved; // templates that are not in the library
+		bool                                        changed = false;
 		for (;;) {
-			auto it = std::ranges::find_if(g.nodes, is_repeat);
+			auto it = std::ranges::find_if(g.nodes, [&](const node_record& n) {
+				return is_repeat(n) || (is_template(n) && !unresolved.contains(n.id));
+			});
 			if (it == g.nodes.end()) {
 				break;
 			}
-			auto index = static_cast<std::size_t>(it - g.nodes.begin());
-			inline_expansion(g, index, expander(types, options, *it).expand(g.nodes.size()));
+			auto        index  = static_cast<std::size_t>(it - g.nodes.begin());
+			node_record node   = *it;
+			auto        parent = inside.find(node.id);
+			auto        chain  = parent != inside.end() ? parent->second : std::vector<std::string>();
+
+			expansion e;
+			if (is_repeat(node)) {
+				e = expander(types, options, node).expand(g.nodes.size());
+			} else {
+				resolved_template resolved = resolve_template(options.templates, *node.settings);
+				if (!resolved.file) {
+					unresolved.insert(node.id);
+					continue;
+				}
+				const std::string& id = resolved.header.id;
+				if (std::ranges::find(chain, id) != chain.end()) {
+					std::string path;
+					for (auto& c : chain) {
+						path += c + " -> ";
+					}
+					throw error::invalid_argument("template " + id + " contains itself: " + path + id);
+				}
+				chain.push_back(id);
+				e = template_expander(options, node, resolved, snap.domain()).expand(g.nodes.size());
+			}
+			for (auto& n : e.nodes) {
+				inside[n.id] = chain;
+			}
+			inline_expansion(g, index, std::move(e));
+			changed = true;
+		}
+		if (!changed) {
+			return {};
 		}
 		return make_snapshot(snap, std::move(g));
 	}

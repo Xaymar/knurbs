@@ -8,6 +8,7 @@
 #include "knurbs/error.hpp"
 #include "knurbs/graph/node.hpp"
 #include "subgraph.hpp"
+#include "templates-impl.hpp"
 
 namespace knurbs::graph::detail {
 
@@ -121,6 +122,51 @@ namespace knurbs::graph::detail {
 				}
 				for (auto& p : spec.collect) {
 					g.outputs.push_back(decl(p.name, "video-list"));
+				}
+				return {{g}};
+			}
+			ref<node_instance> create(const data&) const override
+			{
+				return make<instance>();
+			}
+		};
+
+		// A use of a template: the compiler replaces it with the inside of the template (see expand_subgraphs), so the node
+		// itself never runs, except as a disabled one when the template is not installed. Its ports are the entries of the
+		// setting `template-ports`.
+		class template_type final : public node_type {
+			class instance final : public node_instance {
+				public:
+				format_map output_formats(const format_map&, const data&) override
+				{
+					return {};
+				}
+				value_map process(process_context&) override
+				{
+					return {};
+				}
+			};
+
+			public:
+			std::string_view id() const noexcept override
+			{
+				return template_node_type_id;
+			}
+			std::string_view domain() const noexcept override
+			{
+				return {};
+			}
+			std::string_view category() const noexcept override
+			{
+				return "Flow";
+			}
+			port_set ports(const data& settings) const override
+			{
+				port_group g;
+				g.name  = "ports";
+				g.count = arity::single;
+				for (auto& p : read_template_ports(settings)) {
+					(p.output ? g.outputs : g.inputs).push_back(port_decl{p.name, type_expr{p.type, {}, {}}, true});
 				}
 				return {{g}};
 			}
@@ -269,6 +315,7 @@ namespace knurbs::graph::detail {
 	{
 		r.add(make<previous_frame_type>());
 		r.add(make<repeat_type>());
+		r.add(make<template_type>());
 		r.add(make<collect_type>());
 		r.add(make<index_type>());
 	}

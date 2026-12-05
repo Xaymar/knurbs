@@ -16,6 +16,7 @@
 #include "knurbs/error.hpp"
 #include "plan-impl.hpp"
 #include "subgraph.hpp"
+#include "templates-impl.hpp"
 
 namespace knurbs::graph {
 
@@ -236,6 +237,11 @@ namespace knurbs::graph {
 				ni.reason = "node type " + rec.type_id + " failed: " + e.what();
 			} catch (...) {
 				ni.reason = "node type " + rec.type_id + " failed";
+			}
+			// A template node that is still here was not found in the library.
+			if (ni.reason.empty() && rec.type_id == template_node_type_id) {
+				auto use  = detail::read_template_use(*rec.settings);
+				ni.reason = "missing template " + use.id + " " + std::to_string(use.version);
 			}
 		}
 

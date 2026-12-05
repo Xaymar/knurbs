@@ -79,6 +79,7 @@ target_sources(
     source/graph/plan-impl.hpp
     source/graph/subgraph.cpp
     source/graph/subgraph.hpp
+    source/graph/templates-impl.hpp
     source/graph/templates.cpp
     source/graph/types.cpp
     source/graph/typing.cpp

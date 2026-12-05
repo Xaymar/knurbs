@@ -7,6 +7,7 @@
 #include "knurbs/graph/graph.hpp"
 #include "knurbs/graph/node.hpp"
 #include "knurbs/graph/plan.hpp"
+#include "knurbs/graph/templates.hpp"
 #include "knurbs/object.hpp"
 #include "knurbs/ref.hpp"
 #include "knurbs/registry.hpp"
@@ -34,6 +35,8 @@ namespace knurbs::graph {
 	struct compile_options {
 		std::uint32_t max_repeat_count = 64;
 		std::size_t   max_steps        = 4096;
+		// Where template nodes find their templates; without one, every template node is missing.
+		ref<template_library> templates;
 	};
 
 	// Compiles `snap` into a plan. Instances are taken from `store` (and created in it for new nodes); the plan holds the
@@ -53,8 +56,12 @@ namespace knurbs::graph {
 	// whose wanted_format differs is disabled (plan::mismatches, graph::insert_conversions). A throw from the
 	// instance's wanted_format or output_formats disables the node, as does a format of another type than its port's.
 	//
-	// Throws error::invalid_argument for a cycle that no `breaks_cycles` node breaks; the message lists the IDs of the
-	// nodes of the cycle, in order.
+	// Repeat groups and template nodes are expanded first (see template_node_type_id), nested ones too, and
+	// `max_steps` bounds the nodes of the result. A template node whose template is not in `options.templates` is
+	// disabled with "missing template <id> <version>" and keeps its wires.
+	//
+	// Throws error::invalid_argument for a cycle that no `breaks_cycles` node breaks (the message lists the IDs of the
+	// nodes of the cycle, in order) and for a template that contains itself (the message lists the template IDs).
 	KNURBS_API ref<plan> compile(const snapshot& snap, const registry& types, instance_store& store, const compile_options& options = {});
 
 } // namespace knurbs::graph

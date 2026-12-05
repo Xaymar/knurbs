@@ -22,10 +22,27 @@ namespace knurbs::graph {
 		class template_library_impl;
 	}
 
+	// The type ID of the node that uses a template (domain-agnostic, like repeat). Its settings are `template-id`,
+	// `template-version`, `template-signature` (of the version it was saved with), `template-ports` (an array of
+	// objects with `name`, `direction` ("input" or "output") and `type`: the ports of that version) and one value per
+	// exposed parameter, under the parameter's name. Its ports are the entries of `template-ports`.
+	//
+	// The compiler replaces the node with the inside of the template (see compile_options::templates): the newest
+	// version with the saved signature, else exactly the saved version. When neither is in the library, the node is
+	// disabled with "missing template <id> <version>" and keeps its wires.
+	inline constexpr const char* template_node_type_id = "com.xaymar.knurbs.graph.template";
+
 	// The canonical text of the interface a template exposes: the inputs, the outputs and the parameters, each sorted
 	// by name and joined with `;`, the three lists joined with `|`. An input or output is `name:type`, a parameter is
 	// its name: `in:video|out:video|radius`. Two versions of a template are compatible when their signatures are equal.
 	KNURBS_API std::string signature(const template_header& header);
+
+	// The settings of a new template node for the template `header`: the ID, version, signature and ports. Parameters
+	// have no value (the template's own setting applies).
+	KNURBS_API ref<data> template_node_settings(const template_header& header);
+	// The same for the template file `file`, with the current value of every exposed parameter. Throws like
+	// read_header.
+	KNURBS_API ref<data> template_node_settings(const data& file);
 
 	// The templates a frontend knows: bundled ones and those of the user's template folder. A template is a graph file
 	// (see to_data) with a header that has an ID. Thread-safe.
