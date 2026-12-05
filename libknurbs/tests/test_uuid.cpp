@@ -92,6 +92,11 @@ static void test_derive_deterministic(void**)
 	auto fixed = uuid::parse("01890a5d-ac96-774b-bcce-b302099a8057");
 	assert_true(fixed.has_value());
 	assert_true(uuid::derive(*fixed, "x") == uuid::derive(*fixed, "x"));
+	// Golden values (also computed by an independent implementation of the algorithm), so that every platform derives
+	// the same IDs for the nodes of an expanded template or repeat group.
+	assert_string_equal(uuid::derive(*fixed, "x").to_string().c_str(), "3f10d545-5746-8060-ad6c-f5ea3499437b");
+	assert_string_equal(uuid::derive(*fixed, "3/abc").to_string().c_str(), "7dc2faa1-9300-8266-bee1-cb1888195003");
+	assert_string_equal(uuid::derive(*fixed, "").to_string().c_str(), "9e562b1c-cba9-83d3-b67f-61f1ed38cb0d");
 	assert_true(std::hash<uuid>{}(a) == std::hash<uuid>{}(uuid::derive(p, "3/abc")));
 }
 
