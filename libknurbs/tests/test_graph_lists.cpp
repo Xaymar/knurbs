@@ -344,7 +344,8 @@ static void test_list_binds_element(void**)
 	f.g->connect({k, "out"}, {up, "in"});
 	assert_true(f.g->port_type({up, "in"}) == "list.int");
 	assert_true(f.g->port_type({up, "out"}) == "int");
-	for (auto& n : f.g->snapshot()->nodes()) {
+	auto snap = f.g->snapshot();
+	for (auto& n : snap->nodes()) {
 		if (n.id == up) {
 			assert_true(n.bound_types.at("t") == "int");
 		}
