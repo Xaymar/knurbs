@@ -458,7 +458,8 @@ namespace {
 
 		node_id added = g2->add_node(add_id, none());
 		assert_false(ids.contains(added));
-		for (auto& n : g2->snapshot()->nodes()) {
+		auto after = g2->snapshot(); // held: a range over a temporary's member would dangle
+		for (auto& n : after->nodes()) {
 			if (n.id == added) {
 				for (auto& p : n.pins) {
 					assert_false(ids.contains(p.id));
