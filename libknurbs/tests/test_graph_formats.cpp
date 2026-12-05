@@ -25,7 +25,9 @@ namespace {
 	constexpr const char* convert_id = "com.example.fake.convert";
 	constexpr const char* wrong_id   = "com.example.fake.wrong-type";
 	constexpr const char* gpu_sink   = "com.example.fake.gpu-sink";
+	constexpr const char* mix_id     = "com.example.fake.mix";
 	constexpr const char* flex_id    = "com.example.fake.flex-convert";
+	constexpr const char* prev_id    = "com.xaymar.knurbs.graph.previous-frame";
 
 	// A convert node type whose ports() throws on call number `throw_on` (0: never), and that has ports `x` and `y`
 	// instead of `in` and `out` when its settings have `odd`.
@@ -359,6 +361,63 @@ static void test_insert_conversions_wire_changed_meanwhile(void**)
 	assert_false(std::ranges::contains(snap->wires(), snap->pin_of({f.sink2, "in"}).value(), &wire_record::to));
 }
 
+namespace {
+
+	// source (rgba) -> mix in.0, mix -> add -> previous-frame -> mix in.1.
+	struct cycle : fixture {
+		node_id src = node(source_id, "format", "rgba");
+		node_id mix;
+		node_id add = node(add_id);
+		node_id prev;
+
+		explicit cycle(bool want_hdr)
+		{
+			auto settings = knurbs::data::create();
+			if (want_hdr) {
+				settings->set_string("wants", "hdr");
+				settings->set_string("wants-port", "in.1");
+			}
+			mix      = g->add_node(mix_id, settings);
+			settings = knurbs::data::create();
+			settings->set_string("type", "video-cpu");
+			prev = g->add_node(prev_id, settings);
+			g->connect({src, "out"}, {mix, "in.0"});
+			g->connect({prev, "out"}, {mix, "in.1"});
+			g->connect({mix, "out"}, {add, "in"});
+			g->connect({add, "out"}, {prev, "in"});
+		}
+	};
+
+} // namespace
+
+static void test_mismatch_through_previous_frame(void**)
+{
+	cycle f(true);
+	auto  p = f.compile_now();
+	auto  m = p->mismatches();
+	assert_int_equal(m.size(), 1);
+	assert_true(m[0].input.node == f.mix && m[0].input.port == "in.1");
+	assert_true(m[0].offered->describe() == "video-cpu:rgba");
+	assert_true(m[0].wanted->describe() == "video-cpu:hdr");
+	auto* d = diag_of(*p, f.mix);
+	assert_non_null(d);
+	assert_true(d->message == "format mismatch on in.1: video-cpu:rgba vs video-cpu:hdr");
+	assert_non_null(diag_of(*p, f.add));
+	assert_non_null(diag_of(*p, f.prev));
+	assert_null(diag_of(*p, f.src));
+}
+
+static void test_formats_through_previous_frame(void**)
+{
+	cycle f(false);
+	auto  p = f.compile_now();
+	assert_true(p->disabled().empty());
+	assert_true(p->mismatches().empty());
+	auto fmt = p->output_format({f.prev, "out"});
+	assert_non_null(fmt.get());
+	assert_true(fmt->describe() == "video-cpu:rgba");
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -375,6 +434,8 @@ int main()
 		cmocka_unit_test(test_insert_conversions_skips_converter_without_ports),
 		cmocka_unit_test(test_insert_conversions_converter_calls_graph),
 		cmocka_unit_test(test_insert_conversions_wire_changed_meanwhile),
+		cmocka_unit_test(test_mismatch_through_previous_frame),
+		cmocka_unit_test(test_formats_through_previous_frame),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

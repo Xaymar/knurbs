@@ -119,22 +119,24 @@ namespace fakes_detail {
 		bool                        throw_  = false;
 		std::int64_t                fps_    = 60;
 		std::string                 wants_; // the format name wanted on every input; empty: the offered one
+		std::string                 wants_port_; // when set, `wants` applies to this input only
 
 		public:
 		explicit fake_instance(std::shared_ptr<fake_stats> s) : stats_(std::move(s)) {}
 		void update(const knurbs::data& settings) override
 		{
 			++stats_->update;
-			format_ = string_or(settings, "format", "rgba");
-			add_    = int_or(settings, "add", 0);
-			pick_   = string_or(settings, "pick", "a");
-			throw_  = bool_or(settings, "throw", false);
-			fps_    = int_or(settings, "fps", 60);
-			wants_  = string_or(settings, "wants", "");
+			format_     = string_or(settings, "format", "rgba");
+			add_        = int_or(settings, "add", 0);
+			pick_       = string_or(settings, "pick", "a");
+			throw_      = bool_or(settings, "throw", false);
+			fps_        = int_or(settings, "fps", 60);
+			wants_      = string_or(settings, "wants", "");
+			wants_port_ = string_or(settings, "wants-port", "");
 		}
-		ref<knurbs::graph::format> wanted_format(std::string_view, const ref<knurbs::graph::format>& offered) override
+		ref<knurbs::graph::format> wanted_format(std::string_view key, const ref<knurbs::graph::format>& offered) override
 		{
-			if (wants_.empty() || !offered) {
+			if (wants_.empty() || !offered || (!wants_port_.empty() && key != wants_port_)) {
 				return offered;
 			}
 			return knurbs::make<fake_format>(std::string(offered->type()), wants_);

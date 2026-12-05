@@ -328,13 +328,15 @@ namespace knurbs::graph {
 		auto failed = [](const char* what, const std::exception* e) {
 			return std::string(what) + " failed" + (e ? std::string(": ") + e->what() : std::string());
 		};
-		for (auto n : order_of()) {
+		// Consumers of a node that breaks cycles may come before it in the order; they are resolved again afterwards.
+		std::vector<bool> deferred(nodes.size(), false);
+		auto              resolve_node = [&](std::size_t n) {
 			if (!info[n].reason.empty()) {
-				continue;
+				return;
 			}
 			ref<node_instance> inst = instances.find(nodes[n].id);
 			if (!inst) {
-				continue;
+				return;
 			}
 			format_map offered;
 			for (auto& in : info[n].inputs) {
@@ -345,11 +347,15 @@ namespace knurbs::graph {
 				auto f = output_fmt.find(from->second);
 				if (f != output_fmt.end() && f->second) {
 					offered.emplace(in.key, f->second);
+				} else if (auto p = owner_of.at(from->second); breaks(p) && info[p].reason.empty()) {
+					deferred[n] = true;
 				}
 			}
 
 			std::vector<format_mismatch> found;
 			std::string                  error;
+			std::string                  mismatch;
+			const char*                  stage = "wanted_format";
 			try {
 				for (auto& [key, fmt] : offered) {
 					ref<format> wanted = inst->wanted_format(key, fmt);
@@ -357,20 +363,24 @@ namespace knurbs::graph {
 						found.push_back({endpoint{nodes[n].id, key}, fmt, wanted});
 					}
 				}
+				if (!found.empty()) {
+					stage    = "describe";
+					mismatch = "format mismatch on " + found.front().input.port + ": " + found.front().offered->describe()
+						+ " vs " + found.front().wanted->describe();
+				}
 			} catch (const std::exception& e) {
-				error = failed("wanted_format", &e);
+				error = failed(stage, &e);
 			} catch (...) {
-				error = failed("wanted_format", nullptr);
+				error = failed(stage, nullptr);
 			}
 			if (!error.empty()) {
 				disable(n, std::move(error));
-				continue;
+				return;
 			}
 			if (!found.empty()) {
-				disable(n, "format mismatch on " + found.front().input.port + ": " + found.front().offered->describe() + " vs "
-								   + found.front().wanted->describe());
+				disable(n, std::move(mismatch));
 				mismatches.insert(mismatches.end(), found.begin(), found.end());
-				continue;
+				return;
 			}
 
 			format_map produced;
@@ -391,12 +401,35 @@ namespace knurbs::graph {
 			}
 			if (!error.empty()) {
 				disable(n, std::move(error));
-				continue;
+				return;
 			}
 			for (auto& [key, fmt] : produced) {
 				auto o = std::ranges::find(info[n].outputs, key, &output_info::key);
 				if (o != info[n].outputs.end() && fmt) {
 					output_fmt[o->pin] = fmt;
+				}
+			}
+		};
+		for (auto n : order_of()) {
+			resolve_node(n);
+		}
+
+		// Second pass: the breakers have reported their formats (what their input is offered), so the consumers that
+		// were missing one are resolved again, with every node downstream of them, in order.
+		std::vector<bool> redo = deferred;
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (auto& e : edges) {
+				if (redo[e.from] && !breaks(e.from) && !redo[e.to]) {
+					redo[e.to] = true;
+					changed    = true;
+				}
+			}
+		}
+		if (std::ranges::contains(redo, true)) {
+			for (auto n : order_of()) {
+				if (redo[n]) {
+					resolve_node(n);
 				}
 			}
 		}
