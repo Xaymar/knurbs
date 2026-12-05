@@ -143,6 +143,27 @@ Chosen by Xaymar: **1** (2026-12-05).
 - **Published output:** any output port can be published under a name. Published
   video outputs are what the scene editor calls *sources*.
 
+### One generic graph, several domains
+
+The node graph itself is generic (Xaymar, 2026-12-05). The pipeline graph, the
+shader graph and later the control graph are **domains** on top of one graph
+model. Each domain supplies its own port types (pipeline: `video`, `audio`,
+`packets`, ...; shader: `int`, `float`, `half`, vectors, textures, ...). The
+model, type checking, cycle checks and the file format exist once.
+
+- **Single or multiple inputs.** A node declares whether a port takes one
+  wire or a variable number. Variable ports come in **slot groups**: every
+  slot of a group has all the group's ports, so linked ports are added and
+  removed together (Xaymar, 2026-12-05). A scene layer is a slot with a
+  `video` and an `audio` input; a transition has exactly two such slots.
+  Scenes and transitions are the first users, but any node type can use them.
+- **Same type only.** Ports can be typed by a type variable with a
+  constraint instead of a fixed type. Xaymar's example: a shader Add node takes
+  any number of operands of one numeric type (`half`, `float`, `double`,
+  `char`, `short`, `int`, `long`, ...), all the same, and adds them as one
+  `a + b + c + ...` chain. The first wire fixes the type for all operands and
+  the result.
+
 ### What the old features become
 
 | libobs concept | In the graph |

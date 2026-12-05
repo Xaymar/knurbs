@@ -7,8 +7,10 @@ compiler that turns a graph into a plan, the executor that runs the plan on
 the CPU, repeat groups, feedback, templates and graph persistence, all tested
 with fake CPU nodes and no GPU.
 
-**Architecture:** A new namespace `knurbs::graph` in libknurbs. A `graph` is
-the editable model. `compile()` takes an immutable snapshot of it and
+**Architecture:** A new namespace `knurbs::graph` in libknurbs. The graph is
+generic: domains (pipeline now, shader and control later) supply port types,
+and the model, type checking (variadic slot groups, type variables), cycles
+and file format are shared. A `graph` is the editable model. `compile()` takes an immutable snapshot of it and
 produces an immutable `plan`. An `executor` runs plans tick by tick on a
 worker pool, keeps node instances alive across plan swaps, and evaluates
 each node at most once per timestamp. Formats and payloads are opaque here
@@ -74,59 +76,75 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
 
 ---
 
-### Task 1: Wire kinds, formats, values and the `node` registry kind
+### Task 1: Domains, port types, values and the `node` registry kind
 
 **Files:**
-- Create: `libknurbs/include/knurbs/graph/types.hpp`
-- Create: `libknurbs/source/graph/types.cpp`
+- Create: `libknurbs/include/knurbs/graph/types.hpp`, `libknurbs/include/knurbs/graph/domain.hpp`
+- Create: `libknurbs/source/graph/types.cpp`, `libknurbs/source/graph/domain.cpp`
 - Modify: `libknurbs/include/knurbs/registry.hpp` (`type_kind`)
 - Modify: `libknurbs/include/knurbs/c/registry.h` (`knurbs_type_kind`: `KNURBS_TYPE_NODE = 0`, `KNURBS_TYPE_SERVICE = 1`) and its `static_assert`s in `libknurbs/source/c/registry.cpp`
 - Modify: the kinds used in `libknurbs/tests/test_registry.cpp`, `test_module.cpp`, `tests/c/test_c_registry.c`, `tests/modules/fake-ok.cpp`, `tests/modules/fake-throws.cpp`, `tests/modules/fake-c.c`
 - Modify: `libknurbs/CMakeLists.txt`, `libknurbs/tests/CMakeLists.txt`
 - Test: `libknurbs/tests/test_graph_types.cpp`
 
+The node graph is generic (Xaymar, 2026-12-05): the pipeline graph, the shader
+graph and later the control graph are **domains** on top of one graph model.
+A domain names its port types and the classes they belong to; everything
+else (model, type checking, cycles, file format) is shared.
+
 **Interfaces:**
 - Produces (namespace `knurbs::graph`):
-  - `enum class wire_kind : std::uint8_t { video, video_list, audio, packets, control };`
-  - `std::string_view to_string(wire_kind) noexcept;` → `"video"`, `"video-list"`, `"audio"`, `"packets"`, `"control"`.
-  - `class format : public object` (abstract, implemented by layer 5 and by tests): `virtual wire_kind kind() const noexcept = 0; virtual bool equals(const format&) const noexcept = 0; virtual std::string describe() const = 0;`
+  - `class domain : public object`: `static ref<domain> create(std::string_view id);` (reverse-DNS ID) `std::string_view id() const noexcept;` `void add_type(std::string_view type_id, std::initializer_list<std::string_view> classes = {});` (type IDs and class names follow the key naming rules; every type is also in the class `any`) `bool has_type(std::string_view) const;` `bool in_class(std::string_view type_id, std::string_view class_name) const;`. A domain is frozen once a graph uses it (`add_type` then throws `error::unsupported`).
+  - `class domain_registry` owned by `core` (`core::graph_domains()`, added to `core.hpp`): `void add(ref<domain>);` (`error::already_exists` for a duplicate ID) `ref<domain> find(std::string_view id) const;`
+  - `ref<domain> pipeline_domain(core&);` The core registers `com.xaymar.knurbs.graph.pipeline` at creation with the types `video`, `video-list`, `audio`, `packets`, `control`. The shader domain (`com.xaymar.knurbs.graph.shader`, numeric and texture types) is registered by the shader graph plan, not here.
+  - `struct type_expr { std::string type; std::string variable; std::string constraint; };` Exactly one of `type` (a fixed type ID) or `variable` (a type variable name local to the node, such as `t`) is set. `constraint` is a class name the variable must stay within (empty means `any`).
+  - `enum class arity : std::uint8_t { single, variadic };`
+  - `struct port_decl { std::string name; type_expr type; bool required = true; };`
+  - `struct port_group { std::string name; arity count = arity::single; std::uint32_t min = 0; std::uint32_t max = 0; /* 0: unlimited */ bool auto_shrink = false; std::vector<port_decl> inputs; std::vector<port_decl> outputs; };`
+    A **variadic group** is a list of slots; every slot has all of the group's ports, so the ports of one slot are added and removed together (a scene layer is the group `layer` with inputs `video` and `audio`; a transition's inputs are the group `scene` with `video` and `audio`, `min = max = 2`). Scenes and transitions are the first users; any node type may use groups (Xaymar, 2026-12-05). A single group is just a set of ordinary ports.
+  - `struct port_set { std::vector<port_group> groups; };`
+  - Port keys: a port of a single group is its plain name (`in`); a port of slot `n` of a variadic group is `<group>.<n>.<port>` (`layer.3.video`); when a variadic group has exactly one port and that port has the group's name, the key is `<group>.<n>` (`operands.2`). `std::string port_key(std::string_view group, std::optional<std::uint32_t> slot, std::string_view port);` and `std::optional<port_ref> parse_port_key(std::string_view);` with `struct port_ref { std::string group; std::optional<std::uint32_t> slot; std::string port; };` — parsing needs the node's `port_set` to tell the short form apart, so the signature is `parse_port_key(const port_set&, std::string_view)`.
+  - `class format : public object` (abstract, implemented by layer 5 and by tests): `virtual std::string_view type() const noexcept = 0;` (the port type it belongs to) `virtual bool equals(const format&) const noexcept = 0; virtual std::string describe() const = 0;`
   - `using timestamp = std::int64_t;`
   - `struct rate { std::int64_t num; std::int64_t den; };` plus `timestamp tick_time(rate, std::int64_t k);` and `std::int64_t tick_index_at_or_before(rate, timestamp);`
-  - `struct value { ref<object> payload; ref<format> fmt; };` A null `payload` is the **fallback value** (transparent frame, silence, no packets, as the consumer's kind implies).
+  - `struct value { ref<object> payload; ref<format> fmt; };` A null `payload` is the **fallback value** (transparent frame, silence, no packets, as the consumer's type implies).
   - `class value_list : public object` with `static ref<value_list> create(std::vector<value>)`, `std::size_t size() const noexcept`, `const value& at(std::size_t) const` (throws `error::out_of_range`).
-  - `struct port_decl { std::string name; wire_kind kind; bool required = true; bool list = false; };`
-  - `struct port_set { std::vector<port_decl> inputs; std::vector<port_decl> outputs; };`
-- Produces: `knurbs::type_kind` becomes `{ node, service }` (pre-1.0 reshape, spec "Plugins and node types"). `test_registry.cpp` switches its fakes to these two kinds.
+- Produces: `knurbs::type_kind` becomes `{ node, service }` (pre-1.0 reshape, spec "Plugins and node types").
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_types.cpp`:
-  - `test_wire_kind_names`: every `wire_kind` maps to the strings above.
+  - `test_pipeline_domain_types`: `pipeline_domain(*core)` has exactly `video`, `video-list`, `audio`, `packets`, `control`, each in class `any`.
+  - `test_domain_classes`: a test domain with `int` and `float` in class `numeric` and `float2` in `vector`: `in_class("int","numeric")` is true, `in_class("float2","numeric")` false.
+  - `test_domain_frozen`: after a graph is created on it (Task 3 adds this assertion; here, after calling the internal `freeze()`), `add_type` throws `error::unsupported`.
+  - `test_domain_duplicate_id`: adding a second domain with the same ID throws `error::already_exists`.
+  - `test_port_keys`: `port_key("in", {}, "in") == "in"`, `port_key("layer", 3, "video") == "layer.3.video"`, `port_key("operands", 2, "operands") == "operands.2"`; `parse_port_key` reverses each for a matching `port_set` and returns `nullopt` for `layer.x.video` and `layer.3.nope`.
   - `test_tick_time_aligned_rates`: for `k` in `0..600`, `tick_time({30,1}, k) == tick_time({60,1}, 2*k)`; `tick_time({60000,1001}, 1) == 16683333`.
-  - `test_tick_time_large_k`: `tick_time({60,1}, 1LL<<40)` doesn't overflow (equals `(1LL<<40) * 1'000'000'000 / 60`, computed in the test with `__int128`/`_mul128` equivalent helper or a precomputed constant).
+  - `test_tick_time_large_k`: `tick_time({60,1}, 1LL<<40)` equals `18325193796266666` (no overflow).
   - `test_tick_index_round_trip`: `tick_index_at_or_before(r, tick_time(r, k)) == k` and `tick_index_at_or_before(r, tick_time(r, k) + 1) == k` for 60, 50 and 60000/1001.
   - `test_value_list_bounds`: `at(size())` throws `error::out_of_range`.
   - `test_rate_invalid`: `tick_time({0,1}, 1)` and `tick_time({60,0}, 1)` throw `error::invalid_argument`.
 - [ ] **Step 2:** Switch every test and fake module listed above to `node` (where it used `source`, `filter`, `transition`, `encoder` or `output`) and `service`; where a test relied on two different kinds, use `node` and `service`.
 - [ ] **Step 3: Run** `ctest -R "test_graph_types|test_registry|test_module|test_c_registry" --output-on-failure`. Expected: build fails (no `knurbs/graph/types.hpp`).
-- [ ] **Step 4: Implement** the declarations above. 128-bit intermediate: `unsigned __int128` on GCC/Clang, `_umul128`/`_udiv128` on MSVC, behind one internal helper in `types.cpp`.
+- [ ] **Step 4: Implement** the declarations above. 128-bit intermediate for `tick_time`: `unsigned __int128` on GCC/Clang, `_umul128`/`_udiv128` on MSVC, behind one internal helper in `types.cpp`.
 - [ ] **Step 5: Run** the same command. Expected: PASS.
-- [ ] **Step 6: Commit** `libknurbs: Add graph wire kinds, formats and values`.
+- [ ] **Step 6: Commit** `libknurbs: Add graph domains, port types and values`.
 
 ### Task 2: `node_type` and `node_instance` interfaces
 
 **Files:**
 - Create: `libknurbs/include/knurbs/graph/node.hpp`
 - Create: `libknurbs/source/graph/node.cpp`
-- Create: `libknurbs/tests/graph-fakes.hpp` (fake formats and node types, grows in later tasks)
+- Create: `libknurbs/tests/graph-fakes.hpp` (fake formats, domains and node types, grows in later tasks)
 - Test: `libknurbs/tests/test_graph_node.cpp`
 
 **Interfaces:**
-- Consumes: Task 1 types; `knurbs::type`, `knurbs::registry`.
+- Consumes: Task 1; `knurbs::type`, `knurbs::registry`.
 - Produces (namespace `knurbs::graph`):
   - `enum class node_flags : std::uint32_t { none = 0, breaks_cycles = 1, clock_root = 2 };` with `|`, `&` operators.
-  - `using format_map = std::map<std::string, ref<format>, std::less<>>;` and `using value_map = std::map<std::string, value, std::less<>>;` Keys of list ports are `"<name>.<n>"` (`"layers.0"`).
+  - `using format_map = std::map<std::string, ref<format>, std::less<>>;` and `using value_map = std::map<std::string, value, std::less<>>;` keyed by port key.
   - `struct tick_info { timestamp time; rate root_rate; };`
-  - `class process_context` (passed by reference, not storable): `timestamp time() const noexcept; const value_map& inputs() const noexcept; void report_format_change() noexcept;`
+  - `class process_context` (passed by reference, not storable): `timestamp time() const noexcept; const value_map& inputs() const noexcept; const data& slot_settings(std::string_view group, std::uint32_t slot) const; void report_format_change() noexcept;`
   - `class node_type : public knurbs::type` with `type_kind kind() const noexcept final` returning `type_kind::node`, plus:
+    - `virtual std::string_view domain() const noexcept = 0;` (a domain ID; a node can only be added to a graph of that domain)
     - `virtual std::string_view category() const noexcept = 0;` (menus only)
     - `virtual port_set ports(const data& settings) const = 0;`
     - `virtual node_flags flags() const noexcept { return node_flags::none; }`
@@ -140,60 +158,82 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
     - `virtual std::vector<std::string> active_inputs(const tick_info&) const;` default: an empty vector meaning "all connected inputs".
     - `virtual void activate() {}` / `virtual void deactivate() {}`
     - `virtual value_map process(process_context& ctx) = 0;`
-  - `graph-fakes.hpp` (tests only): `fake_format(wire_kind, std::string name)`; fake node types `fake_source` (output `out`: payload `fake_payload{int counter}` incremented per process), `fake_add` (input `in`, output `out`, adds a settings int `add`), `fake_mix` (list input `in`, output `out`, sums payloads of present inputs), `fake_sink` (clock root, input `in`, setting `fps` int, records `(time, payload)` pairs), `fake_switch` (inputs `a`, `b`, setting `pick`, `active_inputs` returns only the picked one), `fake_throw` (throws `std::runtime_error` from `process` when setting `throw` is true), `fake_wait` (process waits on a shared `std::latch`). Every fake counts its `process`, `activate` and `deactivate` calls in an `std::atomic<int>` the test can read, and declares the format named by its setting `format` (default `"rgba"`).
+  - `graph-fakes.hpp` (tests only):
+    - `fake_format(std::string type, std::string name)`.
+    - Pipeline-domain fakes: `fake_source` (output `out`: payload `fake_payload{int counter}` incremented per process), `fake_add` (input `in`, output `out`, adds a settings int `add`), `fake_mix` (variadic group `in` with one port `in`, `min = 0`, `auto_shrink = true`; output `out`; sums payloads of present inputs), `fake_scene` (variadic group `layer` with inputs `video` and `audio`, `min = 0`, `auto_shrink = false`; outputs `video`, `audio`), `fake_sink` (clock root, input `in`, setting `fps` int, records `(time, payload)` pairs), `fake_switch` (inputs `a`, `b`, setting `pick`, `active_inputs` returns only the picked one), `fake_throw` (throws `std::runtime_error` from `process` when setting `throw` is true), `fake_wait` (process waits on a shared `std::latch`). Every fake counts its `process`, `activate` and `deactivate` calls in an `std::atomic<int>` the test can read, and reports the format named by its setting `format` (default `"rgba"`).
+    - A numeric test domain `com.example.numbers` with types `char`, `short`, `int`, `long`, `half`, `float`, `double` (class `numeric`) and `float2` (class `vector`), and two fakes in it: `fake_const` (output `out` of the fixed type in setting `type`) and `fake_num_add` (variadic group `operands`, one port `operands` of `type_expr{variable: "t", constraint: "numeric"}`, `min = 2`, `auto_shrink = true`; output `result` of variable `t`). This is the Add node from Xaymar's example (2026-12-05).
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_node.cpp`:
   - `test_node_type_registers_as_node`: a `fake_add` registered in `core::registry()` is listed under `type_kind::node`.
-  - `test_list_port_key`: `port_key("layers", 3) == "layers.3"`, and `parse_port_key("layers.3")` returns `{"layers", 3}`; `parse_port_key("in")` returns `{"in", nullopt}`. (Free functions in `node.hpp`.)
   - `test_default_active_inputs_empty`.
+  - `test_fake_num_add_ports`: `ports()` of `fake_num_add` has one variadic group `operands` with `min == 2` and a result typed by variable `t`.
 - [ ] **Step 2: Run** `ctest -R test_graph_node`. Expected: FAIL (missing header).
 - [ ] **Step 3: Implement** `node.hpp`/`node.cpp` and `graph-fakes.hpp`.
 - [ ] **Step 4: Run** again. Expected: PASS.
 - [ ] **Step 5: Commit** `libknurbs: Add graph node interfaces`.
 
-### Task 3: The graph model
+### Task 3: The graph model: slots and type variables
 
 **Files:**
 - Create: `libknurbs/include/knurbs/graph/graph.hpp`
-- Create: `libknurbs/source/graph/graph-impl.hpp`, `libknurbs/source/graph/graph.cpp`
-- Test: `libknurbs/tests/test_graph_model.cpp`
+- Create: `libknurbs/source/graph/graph-impl.hpp`, `libknurbs/source/graph/graph.cpp`, `libknurbs/source/graph/typing.hpp`, `libknurbs/source/graph/typing.cpp`
+- Test: `libknurbs/tests/test_graph_model.cpp`, `libknurbs/tests/test_graph_typing.cpp`
 
 **Interfaces:**
-- Consumes: Tasks 1 and 2; `core::registry()`.
+- Consumes: Tasks 1 and 2; `core::registry()`, `core::graph_domains()`.
 - Produces (namespace `knurbs::graph`):
   - `using node_id = std::uint64_t;` (never reused within one graph; 0 is invalid)
-  - `struct endpoint { node_id node; std::string port; };` (port may be a list key)
-  - `struct node_record { node_id id; std::string type_id; std::uint32_t type_version; ref<data> settings; bool missing; };`
+  - `struct endpoint { node_id node; std::string port; };` (`port` is a port key)
+  - `struct slot_record { std::string group; std::vector<ref<data>> settings; };` (one `data` per slot, in slot order)
+  - `struct node_record { node_id id; std::string type_id; std::uint32_t type_version; ref<data> settings; std::vector<slot_record> slots; std::map<std::string, std::string, std::less<>> bound_types; bool missing; };` (`bound_types`: type variable → type ID, for the variables currently fixed)
   - `struct wire_record { endpoint from; endpoint to; };`
   - `struct published_record { std::string name; endpoint output; };`
-  - `class snapshot : public object` (immutable): `std::uint64_t revision() const noexcept; const std::vector<node_record>& nodes() const noexcept; const std::vector<wire_record>& wires() const noexcept; const std::vector<published_record>& published() const noexcept;`
+  - `class snapshot : public object` (immutable): `std::string_view domain() const noexcept; std::uint64_t revision() const noexcept; const std::vector<node_record>& nodes() const noexcept; const std::vector<wire_record>& wires() const noexcept; const std::vector<published_record>& published() const noexcept;`
   - `class graph : public object` (thread-safe, one mutex):
-    - `static ref<graph> create(ref<core> c);` (holds a `weak<core>`)
-    - `node_id add_node(std::string_view type_id, ref<data> settings);` An unknown type ID is allowed and the node is `missing` (spec, Templates "Safety"); its ports are whatever wires reference, and `connect` skips the kind check on its side.
+    - `static ref<graph> create(ref<core> c, std::string_view domain_id);` (holds a `weak<core>`; freezes the domain)
+    - `node_id add_node(std::string_view type_id, ref<data> settings);` A type of another domain throws `error::invalid_argument`. An unknown type ID is allowed and the node is `missing` (spec, Templates "Safety"); its ports are whatever wires reference, and type checks are skipped on its side. New nodes start with `min` slots in every variadic group.
     - `void remove_node(node_id);` (also removes its wires and publications)
     - `void set_settings(node_id, ref<data>);`
-    - `void connect(const endpoint& output, const endpoint& input);`
-    - `void disconnect(const endpoint& input);`
+    - Slots: `std::uint32_t slot_count(node_id, std::string_view group) const;` `std::uint32_t add_slot(node_id, std::string_view group, std::optional<std::uint32_t> at = {});` `void remove_slot(node_id, std::string_view group, std::uint32_t slot);` `void move_slot(node_id, std::string_view group, std::uint32_t from, std::uint32_t to);` `ref<data> slot_settings(node_id, std::string_view group, std::uint32_t slot) const;` `void set_slot_settings(node_id, std::string_view group, std::uint32_t slot, ref<data>);` Removing or moving a slot renumbers the slots after it and moves their wires, publications and settings with them. `remove_slot` below `min` throws `error::invalid_argument`.
+    - `void connect(const endpoint& output, const endpoint& input);` Connecting to slot `n == slot_count` of a variadic group adds that slot first. A slot number above `slot_count`, or adding a slot beyond `max`, throws `error::out_of_range`.
+    - `void disconnect(const endpoint& input);` In an `auto_shrink` group, a slot left with no wires is removed (renumbering as above), but never below `min`.
     - `void publish(const endpoint& output, std::string_view name);` / `void unpublish(std::string_view name);`
+    - `std::optional<std::string> port_type(const endpoint&) const;` the fixed type, the bound type of its variable, or empty while the variable is unbound.
     - `ref<snapshot> snapshot() const;`
     - `std::uint64_t revision() const noexcept;` (incremented by every successful edit)
-  - Errors: unknown node → `error::not_found`; unknown port, an output used as input or the other way round, mismatched `wire_kind`, list index on a non-list port or a plain name on a list port, invalid published name → `error::invalid_argument`; an input that already has a wire, a duplicate published name → `error::already_exists`. Ports of a node come from `node_type::ports(settings)`; changing settings so a connected port disappears drops that wire.
+  - **Type checking** (`typing.cpp`): on `connect`, the output's type and the input's type are unified. A fixed type against a fixed type must be equal. A variable that is unbound binds to the other side's type if that type is in the variable's constraint class; all ports of that node using the same variable then have that type. Two unbound variables on both sides can't be connected (`error::invalid_argument`, "connect a typed port first"). On `disconnect` and slot removal, a node's variable is unbound again when no wire on any of its ports using that variable remains. A type change of a bound variable never happens implicitly: to change `int` to `float`, the user disconnects first.
+  - Errors: unknown node → `error::not_found`; unknown port, an output used as input or the other way round, a type mismatch (message `"type mismatch: <a> vs <b>"`), a type outside a variable's constraint (message `"<type> is not <class>"`), invalid published name → `error::invalid_argument`; an input that already has a wire, a duplicate published name → `error::already_exists`. Ports of a node come from `node_type::ports(settings)`; changing settings so a connected port disappears drops that wire.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_model.cpp`:
   - `test_add_connect_snapshot`: source → add → sink; snapshot has 3 nodes, 2 wires; revision is 5 (3 adds, 2 connects).
+  - `test_wrong_domain_rejected`: adding `fake_num_add` to a pipeline graph throws `error::invalid_argument`.
   - `test_fan_out`: one `fake_source.out` connected to two `fake_add.in`; both wires present.
   - `test_input_takes_one_wire`: second connect to the same input throws `error::already_exists`.
-  - `test_kind_mismatch`: a fake audio output into a video input throws `error::invalid_argument`.
-  - `test_list_ports`: `layers.0`, `layers.5` on `fake_mix` both accepted; `layers` alone and `in.0` on a non-list port rejected.
+  - `test_type_mismatch`: an `audio` output into a `video` input throws `error::invalid_argument` with `"type mismatch: audio vs video"`.
+  - `test_variadic_grows_on_connect`: `fake_mix` starts with 0 slots; connecting to `in.0` then `in.1` gives `slot_count == 2`; connecting to `in.3` throws `error::out_of_range`.
+  - `test_auto_shrink_renumbers`: three wires into `in.0..2`; disconnect `in.1`: `slot_count == 2` and the wire formerly on `in.2` is now on `in.1`.
+  - `test_group_slots_move_together`: `fake_scene` with `add_slot("layer")` twice: ports `layer.0.video`, `layer.0.audio`, `layer.1.video`, `layer.1.audio` exist; `remove_slot(layer, 0)` drops both wires of slot 0 and renumbers slot 1's wires and its slot settings to slot 0.
+  - `test_no_auto_shrink_keeps_slot`: disconnecting both ports of a `fake_scene` layer keeps the slot and its settings.
+  - `test_move_slot`: `move_slot(layer, 2, 0)` reorders wires and slot settings.
+  - `test_max_slots`: a fake transition (group `scene`, `min = max = 2`) starts with 2 slots; connecting to `scene.2.video` and `add_slot` both throw `error::out_of_range`.
+  - `test_min_slots`: `fake_num_add` starts with 2 slots; `remove_slot` below 2 throws `error::invalid_argument`; disconnecting in an auto-shrink group never goes below 2.
   - `test_remove_node_drops_wires_and_publications`.
   - `test_settings_change_drops_vanished_port_wires`: a fake whose ports depend on a settings int `outputs`; lowering it drops the wire from the vanished port.
   - `test_missing_type_node_keeps_wires`: `add_node("com.example.unknown", ...)` gives `missing == true`; wires to/from its ports (any name) can be made.
   - `test_snapshot_is_immutable`: edits after `snapshot()` don't change the earlier snapshot.
   - `test_publish_names`: `publish` with `"Cam"` (uppercase) throws `error::invalid_argument`; `"cam-soft"` works; duplicate throws `error::already_exists`.
-- [ ] **Step 2: Run** `ctest -R test_graph_model`. Expected: FAIL.
-- [ ] **Step 3: Implement** with the derived-implementation pattern (`graph_impl final : graph`). The snapshot copies vectors; node settings are cloned into the snapshot so later edits never alias them.
-- [ ] **Step 4: Run** again. Expected: PASS.
-- [ ] **Step 5: Commit** `libknurbs: Add the graph model`.
+- [ ] **Step 2: Write the failing tests** in `test_graph_typing.cpp` (numbers domain):
+  - `test_variable_binds_on_first_wire`: `const(int)` → `add.operands.0`: `port_type(add.result) == "int"` and `port_type(add.operands.1) == "int"`.
+  - `test_same_type_only`: after that, `const(float)` → `add.operands.1` throws `"type mismatch: float vs int"`.
+  - `test_constraint_enforced`: `const(float2)` into an unbound `add.operands.0` throws `"float2 is not numeric"`.
+  - `test_variable_unbinds`: disconnect the only operand wire: `port_type(add.result)` is empty again, and a `float` operand is accepted.
+  - `test_chain_binds_through`: `const(double)` → `add1.operands.0`, `add1.result` → `add2.operands.0`: `add2.result` is `double`.
+  - `test_two_unbound_variables_rejected`: `add1.result` → `add2.operands.0` with both unbound throws `error::invalid_argument`.
+  - `test_output_bound_variable_limits_inputs`: `add.result` → a `fake_sink`-like `int`-only input first: `add` binds to `int`, so a `float` operand is then rejected.
+- [ ] **Step 3: Run** `ctest -R "test_graph_model|test_graph_typing"`. Expected: FAIL.
+- [ ] **Step 4: Implement** with the derived-implementation pattern (`graph_impl final : graph`). The snapshot copies vectors; node settings and slot settings are cloned into the snapshot so later edits never alias them.
+- [ ] **Step 5: Run** again. Expected: PASS.
+- [ ] **Step 6: Commit** `libknurbs: Add the generic graph model with slots and type variables`.
 
 ### Task 4: Compiler part 1: instances, validation and cycles
 
@@ -209,7 +249,7 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
   - `struct diagnostic { node_id node; std::string message; };`
   - `class plan : public object` (immutable): `std::uint64_t graph_revision() const noexcept; const std::vector<diagnostic>& disabled() const noexcept;` plus the inspection API that Tasks 5 to 8 extend: `std::vector<node_id> order() const;` (a topological order of every enabled node, including inserted ones).
   - `ref<plan> compile(const snapshot&, const registry&, instance_store&, const compile_options& = {});` with `struct compile_options { std::uint32_t max_repeat_count = 64; std::size_t max_steps = 4096; };`
-  - Core node type `com.xaymar.knurbs.graph.previous-frame` (flags `breaks_cycles`; one input `in`, one output `out`, any `wire_kind` given by setting `kind`), registered by a function `void register_core_node_types(registry&)` called from `core::create`.
+  - Core node type `com.xaymar.knurbs.graph.previous-frame` (flags `breaks_cycles`; one input `in`, one output `out`, any type of the graph's domain, given by setting `type`), registered by a function `void register_core_node_types(registry&)` called from `core::create`.
   - Errors: a cycle with no `breaks_cycles` node throws `error::invalid_argument` whose message lists the node IDs of the cycle, in order. Missing node types, and nodes with a required input that is unconnected or fed only by disabled nodes, are **disabled** with a diagnostic, not errors; disabling propagates downstream through required inputs.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_compile.cpp`:
@@ -238,7 +278,7 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
   - `struct wire_info { endpoint from; endpoint to; ref<format> fmt; bool converted; };` and `plan::wires() const -> std::vector<wire_info>` (the compiled view: a converted wire shows up as two wires through the inserted node, `converted == true`).
   - `plan::output_format(const endpoint&) const -> ref<format>`.
   - Inserted conversion nodes get IDs from a range that the graph never uses (top bit set), are created per consumer input (spec: "on the consumer's side"; two consumers wanting the same conversion still get one inserted node each), and keep their instance across recompiles while the same consumer input still needs the same conversion.
-  - Rules: formats propagate in `order()`. For each input, the compiler calls `wanted_format(input, offered)`; when the result is not `equals` to `offered`, it asks the provider; no conversion means the consumer is disabled with the diagnostic `"no conversion from <describe> to <describe>"`. A `wire_kind` mismatch between a declared output and the format it reports is a plugin bug: the producer is disabled.
+  - Rules: formats propagate in `order()`. For each input, the compiler calls `wanted_format(input, offered)`; when the result is not `equals` to `offered`, it asks the provider; no conversion means the consumer is disabled with the diagnostic `"no conversion from <describe> to <describe>"`. A format whose `type()` differs from the output port's type is a plugin bug: the producer is disabled.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_formats.cpp` (a fake provider converts `rgba`↔`hdr` and counts calls; fakes report the format named in settings):
   - `test_formats_propagate`: `plan.output_format(add.out)` is the source's format.
@@ -261,7 +301,7 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
 **Interfaces:**
 - Consumes: Tasks 3 to 5; the graph file format of Task 12 is not needed yet (the subgraph is held as `data`, the same shape Task 12 will write, see below).
 - Produces:
-  - Core node type `com.xaymar.knurbs.graph.repeat`. Settings: `count` (int), `graph` (object: `nodes`, `wires` arrays as in Task 12), `inputs`, `outputs`, `carried`, `collect` (arrays of objects `{ "name", "node", "port", "kind" }`; `carried` entries have `"input-node"`, `"input-port"`, `"output-node"`, `"output-port"`). Its ports: one input per `inputs` and `carried` entry, one output per `outputs` and `carried` entry, and one `video-list` output per `collect` entry.
+  - Core node type `com.xaymar.knurbs.graph.repeat`. Settings: `count` (int), `graph` (object: `nodes`, `wires` arrays as in Task 12), `inputs`, `outputs`, `carried`, `collect` (arrays of objects `{ "name", "node", "port", "type" }`; `carried` entries have `"input-node"`, `"input-port"`, `"output-node"`, `"output-port"`). Its ports: one input per `inputs` and `carried` entry, one output per `outputs` and `carried` entry, and one `video-list` output per `collect` entry.
   - Core node type `com.xaymar.knurbs.graph.index`: input `list` (`video-list`), output `out` (`video`). Settings: `index` (int, default 0), `mode` (`"absolute"`, `"iteration"`, `"reverse-iteration"`). In `iteration` mode the index is `repeat-iteration + index`; in `reverse-iteration` it is `repeat-count - 1 - repeat-iteration + index`.
   - Expansion (internal, `expand_subgraphs(...)`): before validation, the compiler unrolls every repeat node into `count` copies of its subgraph. Iteration `i`'s carried outputs feed iteration `i+1`'s carried inputs; iteration 0 takes the repeat node's carried inputs; the last iteration's carried outputs are the repeat node's carried outputs. Each copied node's settings get the reserved keys `repeat-iteration` and `repeat-count` (innermost group wins). Collected outputs become one internal collect node producing a `value_list` in iteration order. Expanded node IDs are derived deterministically from `(repeat node id, iteration, inner node id)` so instances survive recompiles.
   - Limits: `count < 1` or `count > compile_options::max_repeat_count`, or more than `max_steps` nodes after expansion, throw `error::invalid_argument` naming the repeat node. Nested repeat groups multiply.
@@ -412,7 +452,7 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
 - Produces:
   - `ref<data> to_data(const snapshot&, const template_header& = {});`
   - `ref<graph> from_data(ref<core> c, const data& file);` (throws `error::invalid_argument` for a malformed file, `error::version_mismatch` for a newer `format`)
-  - `struct template_header { std::string id; std::string name; std::string author; std::uint32_t version = 0; std::vector<exposed_port> inputs; std::vector<exposed_port> outputs; std::vector<exposed_parameter> parameters; };` with `struct exposed_port { std::string name; wire_kind kind; endpoint target; };` and `struct exposed_parameter { std::string name; node_id node; std::string key; };` A root graph has an empty `id`.
+  - `struct template_header { std::string id; std::string name; std::string author; std::uint32_t version = 0; std::vector<exposed_port> inputs; std::vector<exposed_port> outputs; std::vector<exposed_parameter> parameters; };` with `struct exposed_port { std::string name; std::string type; endpoint target; };` and `struct exposed_parameter { std::string name; node_id node; std::string key; };` A root graph has an empty `id`.
   - `template_header read_header(const data& file);`
   - File shape (all keys lowercase, `data_array` holds only objects):
 
@@ -420,10 +460,12 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
 {
   "format": 1,
   "id": "com.example.bloom", "name": "Bloom", "author": "…", "version": 3,
-  "inputs":  [{ "name": "in",  "kind": "video", "node": 1, "port": "in"  }],
-  "outputs": [{ "name": "out", "kind": "video", "node": 4, "port": "out" }],
+  "domain": "com.xaymar.knurbs.graph.pipeline",
+  "inputs":  [{ "name": "in",  "type": "video", "node": 1, "port": "in"  }],
+  "outputs": [{ "name": "out", "type": "video", "node": 4, "port": "out" }],
   "parameters": [{ "name": "radius", "node": 2, "key": "radius" }],
-  "nodes": [{ "id": 1, "type": "com.xaymar.knurbs.filter.blur", "type-version": 2, "settings": { } }],
+  "nodes": [{ "id": 1, "type": "com.xaymar.knurbs.filter.blur", "type-version": 2, "settings": { },
+             "slots": [{ "group": "layer", "settings": [{ }, { }] }] }],
   "wires": [{ "from-node": 1, "from-port": "out", "to-node": 2, "to-port": "in" }],
   "published": [{ "name": "cam-soft", "node": 4, "port": "out" }]
 }
@@ -432,7 +474,7 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
   - Loading runs `node_type::migrate(settings, saved type-version)` when the installed type's `version()` is newer, and keeps missing types as missing nodes with their settings and wires untouched. Saving a missing node writes back exactly what was loaded.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_file.cpp`:
-  - `test_round_trip`: build a graph with fan-out, a list port and a publication; `to_data` → JSON → `from_data` → `to_data` gives identical JSON.
+  - `test_round_trip`: build a graph with fan-out, a variadic group with slot settings, a grouped slot and a publication; `to_data` → JSON → `from_data` → `to_data` gives identical JSON.
   - `test_missing_type_round_trip`: a file with an unknown type loads, compiles with that node disabled, and saves back byte-identical JSON.
   - `test_migrate_called`: a fake type at `version() == 3` loading `type-version: 1` sees `migrate(settings, 1)` once.
   - `test_newer_format_rejected`: `format: 2` throws `error::version_mismatch`.
@@ -454,7 +496,7 @@ PR has merged. Work on a new branch `add-graph-runtime` off it.
 - Consumes: Tasks 6 and 12.
 - Produces:
   - `class template_library : public object`: `static ref<template_library> create(ref<core>);` `void add_directory(const std::filesystem::path&);` (loads every `*.knurbs-graph.json`; files that fail to parse are logged and skipped) `void add(ref<data> file);` `std::vector<template_header> list() const;` `ref<data> find(std::string_view id, std::uint32_t version) const;` `ref<data> newest_compatible(std::string_view id, std::string_view signature) const;`
-  - `std::string signature(const template_header&);` canonical text of the exposed interface: inputs and outputs as `name:kind` sorted by name, then parameters sorted, joined with `;` and `|` (e.g. `"in:video|out:video|radius"`).
+  - `std::string signature(const template_header&);` canonical text of the exposed interface: inputs and outputs as `name:type` sorted by name, then parameters sorted, joined with `;` and `|` (e.g. `"in:video|out:video|radius"`).
   - Template use is a node of type `com.xaymar.knurbs.graph.template` with settings `template-id`, `template-version`, `template-signature` and the exposed parameters by name. Its ports come from the header found in the library (`compile_options::templates`, `ref<template_library>`).
   - Resolution at compile (spec, Templates "Referenced, not copied"): use `newest_compatible(id, signature)`; if none is compatible, use `find(id, template-version)`; if neither exists, the node is disabled with `"missing template <id> <version>"` and keeps its wires.
   - Expansion reuses Task 6's subgraph inlining: exposed inputs and outputs map onto inner endpoints, exposed parameters overwrite the inner node's settings key. Expanded IDs are derived like repeat groups, with the template node's ID.
