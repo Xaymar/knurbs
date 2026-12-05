@@ -145,7 +145,7 @@ namespace knurbs::graph {
 
 		bool executor_impl::on_worker() const noexcept
 		{
-			return std::ranges::contains(worker_ids_, std::this_thread::get_id());
+			return std::ranges::find(worker_ids_, std::this_thread::get_id()) != worker_ids_.end();
 		}
 
 		void executor_impl::destroy() noexcept

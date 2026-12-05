@@ -399,7 +399,8 @@ static void test_insert_conversions_wire_changed_meanwhile(void**)
 	auto snap = f.g->snapshot();
 	assert_int_equal(snap->nodes().size(), 5);
 	assert_int_equal(snap->wires().size(), 2);
-	assert_false(std::ranges::contains(snap->wires(), snap->pin_of({f.sink2, "in"}).value(), &wire_record::to));
+	auto& wires = snap->wires();
+	assert_true(std::ranges::find(wires, snap->pin_of({f.sink2, "in"}).value(), &wire_record::to) == wires.end());
 }
 
 namespace {

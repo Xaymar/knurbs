@@ -121,7 +121,7 @@ namespace knurbs::graph {
 							on_stack[w] = false;
 							comp.push_back(w);
 						} while (w != v);
-						bool cyclic = comp.size() > 1 || std::ranges::contains(adj[v], v);
+						bool cyclic = comp.size() > 1 || std::ranges::find(adj[v], v) != adj[v].end();
 						if (cyclic) {
 							std::ranges::sort(comp);
 							result.push_back(std::move(comp));
