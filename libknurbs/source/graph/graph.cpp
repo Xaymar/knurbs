@@ -578,62 +578,101 @@ namespace knurbs::graph {
 
 		std::vector<node_id> graph_impl::insert_conversions(const plan& compiled)
 		{
-			auto&           from_plan = static_cast<const plan_impl&>(compiled);
-			std::lock_guard guard(mutex_);
-			std::vector<node_id> inserted;
-			for (const format_mismatch& m : from_plan.mismatch_list) {
-				auto in_pin = from_plan.snap->pin_of(m.input);
-				if (!in_pin || !m.offered || !m.wanted) {
-					continue;
+			auto& from_plan = static_cast<const plan_impl&>(compiled);
+
+			// A mismatch whose wire is still there as compiled, and the converter for its type.
+			struct candidate {
+				pin_id         from;
+				pin_id         to;
+				ref<converter> conv;
+				ref<format>    offered;
+				ref<format>    wanted;
+				node_state     node; // the convert node, built outside the lock
+			};
+
+			// The wire into `to` if it still comes from `from`.
+			auto current_wire = [&](pin_id from, pin_id to) -> wire_record* {
+				auto wire = std::ranges::find_if(state_.wires, [&](const wire_record& w) { return w.to == to; });
+				if (wire == state_.wires.end() || wire->from != from || !state_.pin_owner.contains(to)) {
+					return nullptr;
 				}
-				// The wire the plan was compiled with; it has to be there still.
-				const wire_record* compiled_wire = nullptr;
-				for (auto& w : from_plan.snap->wires()) {
-					if (w.to == *in_pin) {
-						compiled_wire = &w;
-						break;
+				return &*wire;
+			};
+
+			// 1. Under the lock: which mismatches can still be fixed, and by which converter.
+			std::vector<candidate> candidates;
+			{
+				std::lock_guard guard(mutex_);
+				for (const format_mismatch& m : from_plan.mismatch_list) {
+					auto in_pin = from_plan.snap->pin_of(m.input);
+					if (!in_pin || !m.offered || !m.wanted) {
+						continue;
 					}
+					// The wire the plan was compiled with; it has to be there still.
+					auto& wires         = from_plan.snap->wires();
+					auto  compiled_wire = std::ranges::find_if(wires, [&](const wire_record& w) { return w.to == *in_pin; });
+					if (compiled_wire == wires.end() || !current_wire(compiled_wire->from, *in_pin)) {
+						continue;
+					}
+					const node_state& consumer = state_.nodes.at(state_.pin_owner.at(*in_pin));
+					auto              type     = resolved_type(consumer, consumer.pins.at(*in_pin).type);
+					if (!type) {
+						continue;
+					}
+					ref<converter> conv = domain_->converter_for(*type);
+					if (!conv) {
+						continue;
+					}
+					candidates.push_back({compiled_wire->from, *in_pin, std::move(conv), m.offered, m.wanted, {}});
 				}
-				if (!compiled_wire) {
-					continue;
-				}
-				auto wire = std::ranges::find_if(state_.wires, [&](const wire_record& w) { return w.to == *in_pin; });
-				if (wire == state_.wires.end() || wire->from != compiled_wire->from) {
-					continue;
-				}
-				auto owner = state_.pin_owner.find(*in_pin);
-				if (owner == state_.pin_owner.end()) {
-					continue;
-				}
-				const node_state& consumer = state_.nodes.at(owner->second);
-				auto              type     = resolved_type(consumer, consumer.pins.at(*in_pin).type);
-				if (!type) {
-					continue;
-				}
-				ref<converter> conv = domain_->converter_for(*type);
-				if (!conv) {
-					continue;
-				}
+			}
+
+			// 2. Without the lock: the converters' settings and the convert nodes (their ports()). A node type that
+			// throws in ports() aborts the whole edit; one without single `in` and `out` ports can't convert.
+			auto has_port = [](const node_state& n, std::string_view name, bool output) {
+				return std::ranges::any_of(n.ports.groups, [&](const port_group& g) {
+					return g.count == arity::single && find_decl(g, name, output);
+				});
+			};
+			std::erase_if(candidates, [&](candidate& c) {
 				ref<data> settings;
 				try {
-					settings = conv->settings(*m.offered, *m.wanted);
+					settings = c.conv->settings(*c.offered, *c.wanted);
 				} catch (...) {
 					// A converter that throws can't fix this wire.
 				}
 				if (!settings) {
-					continue;
+					return true;
 				}
 				settings = settings->clone();
 				settings->set_bool("auto-inserted", true);
-				node_state node  = make_node(conv->node_type_id(), settings);
-				node_id    id    = node.id;
-				pin_id     from  = wire->from;
-				pin_id     to    = *in_pin;
-				insert_node(std::move(node));
-				pin_id conv_in  = materialize(resolve({id, "in"}, mode::connect, false));
-				pin_id conv_out = materialize(resolve({id, "out"}, mode::connect, true));
-				*wire           = {from, conv_in};
-				state_.wires.push_back({conv_out, to});
+				c.node = make_node(c.conv->node_type_id(), settings);
+				return c.node.missing || !has_port(c.node, "in", false) || !has_port(c.node, "out", true);
+			});
+			if (candidates.empty()) {
+				return {};
+			}
+
+			// 3. Under the lock again: skip the wires that changed meanwhile, then apply the rest in one edit.
+			std::lock_guard guard(mutex_);
+			std::erase_if(candidates, [&](const candidate& c) { return !current_wire(c.from, c.to); });
+			std::vector<node_id> inserted;
+			inserted.reserve(candidates.size());
+			// Nothing below throws for a reason other than running out of memory.
+			for (candidate& c : candidates) {
+				node_id id = c.node.id;
+				insert_node(std::move(c.node));
+				const node_state& n = state_.nodes.at(id);
+				auto single = [&](std::string_view port, bool output) {
+					return *std::ranges::find_if(n.single_pins, [&](pin_id pin) {
+						const pin_state& p = n.pins.at(pin);
+						return p.port == port && p.output == output;
+					});
+				};
+				pin_id conv_in              = single("in", false);
+				pin_id conv_out             = single("out", true);
+				*current_wire(c.from, c.to) = {c.from, conv_in};
+				state_.wires.push_back({conv_out, c.to});
 				inserted.push_back(id);
 			}
 			if (!inserted.empty()) {

@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,62 @@ namespace {
 	constexpr const char* convert_id = "com.example.fake.convert";
 	constexpr const char* wrong_id   = "com.example.fake.wrong-type";
 	constexpr const char* gpu_sink   = "com.example.fake.gpu-sink";
+	constexpr const char* flex_id    = "com.example.fake.flex-convert";
+
+	// A convert node type whose ports() throws on call number `throw_on` (0: never), and that has ports `x` and `y`
+	// instead of `in` and `out` when its settings have `odd`.
+	class flex_convert final : public fakes_detail::ports_only_type {
+		int                      throw_on_;
+		mutable std::atomic<int> calls_{0};
+
+		public:
+		explicit flex_convert(int throw_on) : ports_only_type(flex_id, fakes_detail::pipeline_id), throw_on_(throw_on) {}
+		port_set ports(const knurbs::data& settings) const override
+		{
+			if (++calls_ == throw_on_) {
+				throw std::runtime_error("flex_convert");
+			}
+			if (fakes_detail::bool_or(settings, "odd", false)) {
+				return {{fakes_detail::single({fakes_detail::port("x", "video-cpu")}, {fakes_detail::port("y", "video-cpu")})}};
+			}
+			return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+	};
+
+	// Makes flex_convert nodes (with `odd` set when converting to the format odd). settings() calls back into the
+	// graph: it takes a snapshot, and disconnects the input `cut` when that is set.
+	class flex_converter final : public converter {
+		knurbs::weak<graph>       graph_;
+		endpoint                  cut_;
+		mutable std::atomic<bool> cut_done_{false};
+
+		public:
+		mutable std::atomic<int> snapshots{0};
+
+		flex_converter(const ref<graph>& g, endpoint cut) : graph_(g), cut_(std::move(cut)) {}
+		std::string node_type_id() const override
+		{
+			return flex_id;
+		}
+		ref<knurbs::data> settings(const format& from, const format& to) const override
+		{
+			if (auto g = graph_.lock()) {
+				if (g->snapshot()) {
+					++snapshots;
+				}
+				if (!cut_.port.empty() && !cut_done_.exchange(true)) {
+					g->disconnect(cut_);
+				}
+			}
+			auto d = knurbs::data::create();
+			d->set_string("wants", dynamic_cast<const fake_format&>(from).name());
+			d->set_string("format", dynamic_cast<const fake_format&>(to).name());
+			if (dynamic_cast<const fake_format&>(to).name() == "odd") {
+				d->set_bool("odd", true);
+			}
+			return d;
+		}
+	};
 
 	struct fixture {
 		ref<core>           c = core::create(core::options{"config", "cache"});
@@ -73,6 +131,28 @@ namespace {
 		mismatched()
 		{
 			g->connect({src, "out"}, {sink, "in"});
+		}
+	};
+
+	// Two sources (rgba), each into a sink; the first wants hdr, the second `second_wants`.
+	struct two_mismatches : fixture {
+		node_id src1;
+		node_id src2;
+		node_id sink1;
+		node_id sink2;
+		ref<flex_converter> conv;
+
+		two_mismatches(int throw_on, const char* second_wants, bool cut_second = false)
+		{
+			c->registry().add(knurbs::make<flex_convert>(throw_on));
+			src1  = node(source_id, "format", "rgba");
+			src2  = node(source_id, "format", "rgba");
+			sink1 = node(sink_id, "wants", "hdr");
+			sink2 = node(sink_id, "wants", second_wants);
+			g->connect({src1, "out"}, {sink1, "in"});
+			g->connect({src2, "out"}, {sink2, "in"});
+			conv = knurbs::make<flex_converter>(g, cut_second ? endpoint{sink2, "in"} : endpoint{});
+			pipeline_domain(*c)->set_converter("video-cpu", conv);
 		}
 	};
 
@@ -217,6 +297,68 @@ static void test_wrong_reported_type_disables_producer(void**)
 	assert_null(p->output_format({bad, "out"}).get());
 }
 
+static void test_insert_conversions_is_atomic(void**)
+{
+	two_mismatches f(2, "hdr");
+	auto           p = f.compile_now();
+	assert_int_equal(p->mismatches().size(), 2);
+	auto revision = f.g->revision();
+	bool threw    = false;
+	try {
+		f.g->insert_conversions(*p);
+	} catch (const std::runtime_error&) {
+		threw = true;
+	}
+	assert_true(threw);
+	assert_int_equal(f.g->revision(), revision);
+	auto snap = f.g->snapshot();
+	assert_int_equal(snap->nodes().size(), 4);
+	assert_int_equal(snap->wires().size(), 2);
+}
+
+static void test_insert_conversions_skips_converter_without_ports(void**)
+{
+	two_mismatches f(0, "odd");
+	auto           p        = f.compile_now();
+	auto           revision = f.g->revision();
+	auto           inserted = f.g->insert_conversions(*p);
+	assert_int_equal(inserted.size(), 1);
+	assert_int_equal(f.g->revision(), revision + 1);
+	auto snap = f.g->snapshot();
+	assert_int_equal(snap->nodes().size(), 5);
+	assert_int_equal(snap->wires().size(), 3);
+	auto into = snap->endpoint_of(std::ranges::find(snap->wires(), snap->pin_of({f.sink1, "in"}).value(), &wire_record::to)->from);
+	assert_true(into.value().node == inserted[0]);
+
+	auto again = f.compile_now();
+	assert_null(diag_of(*again, f.sink1));
+	assert_non_null(diag_of(*again, f.sink2));
+}
+
+static void test_insert_conversions_converter_calls_graph(void**)
+{
+	two_mismatches f(0, "hdr");
+	auto           p        = f.compile_now();
+	auto           inserted = f.g->insert_conversions(*p);
+	assert_int_equal(inserted.size(), 2);
+	assert_int_equal(f.conv->snapshots.load(), 2);
+}
+
+static void test_insert_conversions_wire_changed_meanwhile(void**)
+{
+	two_mismatches f(0, "hdr", true);
+	auto           p        = f.compile_now();
+	auto           revision = f.g->revision();
+	auto           inserted = f.g->insert_conversions(*p);
+	// settings() disconnected sink2's input: only sink1's wire gets a convert node.
+	assert_int_equal(inserted.size(), 1);
+	assert_true(f.g->revision() > revision);
+	auto snap = f.g->snapshot();
+	assert_int_equal(snap->nodes().size(), 5);
+	assert_int_equal(snap->wires().size(), 2);
+	assert_false(std::ranges::contains(snap->wires(), snap->pin_of({f.sink2, "in"}).value(), &wire_record::to));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -229,6 +371,10 @@ int main()
 		cmocka_unit_test(test_insert_conversions_empty_settings),
 		cmocka_unit_test(test_insert_conversions_stale_plan),
 		cmocka_unit_test(test_wrong_reported_type_disables_producer),
+		cmocka_unit_test(test_insert_conversions_is_atomic),
+		cmocka_unit_test(test_insert_conversions_skips_converter_without_ports),
+		cmocka_unit_test(test_insert_conversions_converter_calls_graph),
+		cmocka_unit_test(test_insert_conversions_wire_changed_meanwhile),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
