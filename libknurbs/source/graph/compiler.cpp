@@ -23,21 +23,29 @@ namespace knurbs::graph {
 			bool        required = true;
 		};
 
+		struct output_info {
+			pin_id      pin;
+			std::string key;
+			std::string type; // the port's fixed or bound type; empty while a variable is unbound
+		};
+
 		struct node_info {
 			const node_record*      record = nullptr;
 			ref<node_type>          type; // empty for a missing node
 			node_flags              flags = node_flags::none;
-			std::vector<input_info> inputs;
+			std::vector<input_info>  inputs;
+			std::vector<output_info> outputs;
 			std::string             reason; // non-empty once the node is disabled
 		};
 
 		struct edge {
 			std::size_t from;
 			std::size_t to;
+			pin_id      from_pin;
 			pin_id      to_pin;
 		};
 
-		const port_decl* find_input(const port_set& ports, std::string_view key)
+		const port_decl* find_port(const port_set& ports, std::string_view key, bool output)
 		{
 			auto ref = parse_port_key(ports, key);
 			if (!ref) {
@@ -47,7 +55,7 @@ namespace knurbs::graph {
 				if (g.name != ref->group) {
 					continue;
 				}
-				for (auto& p : g.inputs) {
+				for (auto& p : output ? g.outputs : g.inputs) {
 					if (p.name == ref->port) {
 						return &p;
 					}
@@ -189,9 +197,19 @@ namespace knurbs::graph {
 				ni.flags = nt->flags();
 				auto ports = nt->ports(*rec.settings);
 				for (auto& p : rec.pins) {
+					const port_decl* d = find_port(ports, p.key, p.output);
 					if (!p.output) {
-						const port_decl* d = find_input(ports, p.key);
 						ni.inputs.push_back({p.id, p.key, d ? d->required : true});
+					} else {
+						std::string type;
+						if (d) {
+							if (!d->type.type.empty()) {
+								type = d->type.type;
+							} else if (auto bound = rec.bound_types.find(d->type.variable); bound != rec.bound_types.end()) {
+								type = bound->second;
+							}
+						}
+						ni.outputs.push_back({p.id, p.key, std::move(type)});
 					}
 				}
 				instances.acquire(rec.id, rec.type_id, ni.type, *rec.settings);
@@ -211,7 +229,7 @@ namespace knurbs::graph {
 			if (from == owner_of.end() || to == owner_of.end()) {
 				continue;
 			}
-			edges.push_back({from->second, to->second, w.to});
+			edges.push_back({from->second, to->second, w.from, w.to});
 			producers[w.to].push_back(from->second);
 		}
 
@@ -237,7 +255,8 @@ namespace knurbs::graph {
 		}
 
 		// Disabling: missing nodes, then required inputs that have no enabled producer, until nothing changes.
-		for (bool changed = true; changed;) {
+		auto disable_fixpoint = [&] {
+			for (bool changed = true; changed;) {
 			changed = false;
 			for (std::size_t i = 0; i < nodes.size(); ++i) {
 				if (!info[i].reason.empty()) {
@@ -260,40 +279,154 @@ namespace knurbs::graph {
 				}
 			}
 		}
+		};
+		disable_fixpoint();
+
+		// Order: Kahn's algorithm over the enabled nodes, the earliest node of the snapshot first.
+		auto order_of = [&] {
+			std::vector<std::size_t>              result;
+			std::vector<std::size_t>              indegree(nodes.size(), 0);
+			std::vector<std::vector<std::size_t>> out(nodes.size());
+			for (auto& e : edges) {
+				if (breaks(e.from) || !info[e.from].reason.empty() || !info[e.to].reason.empty()) {
+					continue;
+				}
+				out[e.from].push_back(e.to);
+				++indegree[e.to];
+			}
+			std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<>> ready;
+			for (std::size_t i = 0; i < nodes.size(); ++i) {
+				if (info[i].reason.empty() && indegree[i] == 0) {
+					ready.push(i);
+				}
+			}
+			while (!ready.empty()) {
+				auto n = ready.top();
+				ready.pop();
+				result.push_back(n);
+				for (auto m : out[n]) {
+					if (--indegree[m] == 0) {
+						ready.push(m);
+					}
+				}
+			}
+			return result;
+		};
+
+		// Formats: along the order, what each node reports is what its consumers are asked about. Disabling a node here
+		// goes through the same fixpoint as above, so the nodes it feeds are skipped when their turn comes.
+		std::map<pin_id, ref<format>> output_fmt;
+		std::vector<format_mismatch>  mismatches;
+		std::map<pin_id, pin_id>      producer_pin; // input pin -> the output pin wired to it
+		for (auto& e : edges) {
+			producer_pin.emplace(e.to_pin, e.from_pin);
+		}
+		auto disable = [&](std::size_t n, std::string reason) {
+			info[n].reason = std::move(reason);
+			disable_fixpoint();
+		};
+		auto failed = [](const char* what, const std::exception* e) {
+			return std::string(what) + " failed" + (e ? std::string(": ") + e->what() : std::string());
+		};
+		for (auto n : order_of()) {
+			if (!info[n].reason.empty()) {
+				continue;
+			}
+			ref<node_instance> inst = instances.find(nodes[n].id);
+			if (!inst) {
+				continue;
+			}
+			format_map offered;
+			for (auto& in : info[n].inputs) {
+				auto from = producer_pin.find(in.pin);
+				if (from == producer_pin.end()) {
+					continue;
+				}
+				auto f = output_fmt.find(from->second);
+				if (f != output_fmt.end() && f->second) {
+					offered.emplace(in.key, f->second);
+				}
+			}
+
+			std::vector<format_mismatch> found;
+			std::string                  error;
+			try {
+				for (auto& [key, fmt] : offered) {
+					ref<format> wanted = inst->wanted_format(key, fmt);
+					if (wanted && !wanted->equals(*fmt)) {
+						found.push_back({endpoint{nodes[n].id, key}, fmt, wanted});
+					}
+				}
+			} catch (const std::exception& e) {
+				error = failed("wanted_format", &e);
+			} catch (...) {
+				error = failed("wanted_format", nullptr);
+			}
+			if (!error.empty()) {
+				disable(n, std::move(error));
+				continue;
+			}
+			if (!found.empty()) {
+				disable(n, "format mismatch on " + found.front().input.port + ": " + found.front().offered->describe() + " vs "
+								   + found.front().wanted->describe());
+				mismatches.insert(mismatches.end(), found.begin(), found.end());
+				continue;
+			}
+
+			format_map produced;
+			try {
+				produced = inst->output_formats(offered);
+				for (auto& [key, fmt] : produced) {
+					auto o = std::ranges::find(info[n].outputs, key, &output_info::key);
+					if (o == info[n].outputs.end() || !fmt || o->type.empty() || fmt->type() == o->type) {
+						continue;
+					}
+					error = "reported format of type " + std::string(fmt->type()) + " on a " + o->type + " port";
+					break;
+				}
+			} catch (const std::exception& e) {
+				error = failed("output_formats", &e);
+			} catch (...) {
+				error = failed("output_formats", nullptr);
+			}
+			if (!error.empty()) {
+				disable(n, std::move(error));
+				continue;
+			}
+			for (auto& [key, fmt] : produced) {
+				auto o = std::ranges::find(info[n].outputs, key, &output_info::key);
+				if (o != info[n].outputs.end() && fmt) {
+					output_fmt[o->pin] = fmt;
+				}
+			}
+		}
 
 		auto result      = make<detail::plan_impl>();
 		result->revision = snap.revision();
+		result->snap     = ref<snapshot>::retain(const_cast<snapshot*>(&snap));
 		for (std::size_t i = 0; i < nodes.size(); ++i) {
 			if (!info[i].reason.empty()) {
 				result->disabled.push_back({nodes[i].id, info[i].reason});
-			}
-		}
-
-		// Order: Kahn's algorithm over the enabled nodes, the earliest node of the snapshot first.
-		std::vector<std::size_t>                     indegree(nodes.size(), 0);
-		std::vector<std::vector<std::size_t>>        out(nodes.size());
-		for (auto& e : edges) {
-			if (breaks(e.from) || !info[e.from].reason.empty() || !info[e.to].reason.empty()) {
 				continue;
 			}
-			out[e.from].push_back(e.to);
-			++indegree[e.to];
-		}
-		std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<>> ready;
-		for (std::size_t i = 0; i < nodes.size(); ++i) {
-			if (info[i].reason.empty() && indegree[i] == 0) {
-				ready.push(i);
-			}
-		}
-		while (!ready.empty()) {
-			auto n = ready.top();
-			ready.pop();
-			result->order.push_back(nodes[n].id);
-			for (auto m : out[n]) {
-				if (--indegree[m] == 0) {
-					ready.push(m);
+			for (auto& o : info[i].outputs) {
+				if (auto f = output_fmt.find(o.pin); f != output_fmt.end()) {
+					result->formats[{nodes[i].id, o.key}] = f->second;
 				}
 			}
+		}
+		for (auto& w : snap.wires()) {
+			auto from = snap.endpoint_of(w.from);
+			auto to   = snap.endpoint_of(w.to);
+			if (!from || !to) {
+				continue;
+			}
+			auto f = result->formats.find({from->node, from->port});
+			result->wire_list.push_back({*from, *to, f != result->formats.end() ? f->second : ref<format>()});
+		}
+		result->mismatch_list = std::move(mismatches);
+		for (auto n : order_of()) {
+			result->order.push_back(nodes[n].id);
 		}
 		return result;
 	}
@@ -311,6 +444,23 @@ namespace knurbs::graph {
 	std::vector<node_id> plan::order() const
 	{
 		return static_cast<const detail::plan_impl*>(this)->order;
+	}
+
+	std::vector<wire_info> plan::wires() const
+	{
+		return static_cast<const detail::plan_impl*>(this)->wire_list;
+	}
+
+	ref<format> plan::output_format(const endpoint& e) const
+	{
+		auto& formats = static_cast<const detail::plan_impl*>(this)->formats;
+		auto  it      = formats.find({e.node, e.port});
+		return it != formats.end() ? it->second : ref<format>();
+	}
+
+	std::vector<format_mismatch> plan::mismatches() const
+	{
+		return static_cast<const detail::plan_impl*>(this)->mismatch_list;
 	}
 
 } // namespace knurbs::graph

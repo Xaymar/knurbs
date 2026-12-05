@@ -43,6 +43,10 @@ namespace knurbs::graph {
 	// through required inputs. Instances are created for every node whose type is registered, enabled or not, since a
 	// node that is disabled for its inputs may be enabled by the next edit.
 	//
+	// Formats are resolved along plan::order(): each enabled input is offered its producer's format, and a consumer
+	// whose wanted_format differs is disabled (plan::mismatches, graph::insert_conversions). A throw from the
+	// instance's wanted_format or output_formats disables the node, as does a format of another type than its port's.
+	//
 	// Throws error::invalid_argument for a cycle that no `breaks_cycles` node breaks; the message lists the IDs of the
 	// nodes of the cycle, in order.
 	KNURBS_API ref<plan> compile(const snapshot& snap, const registry& types, instance_store& store, const compile_options& options = {});

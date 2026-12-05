@@ -41,6 +41,10 @@ class fake_format final : public knurbs::graph::format {
 	{
 		return type_ + ":" + name_;
 	}
+	const std::string& name() const noexcept
+	{
+		return name_;
+	}
 };
 
 class fake_payload final : public knurbs::object {
@@ -114,6 +118,7 @@ namespace fakes_detail {
 		std::string                 pick_   = "a";
 		bool                        throw_  = false;
 		std::int64_t                fps_    = 60;
+		std::string                 wants_; // the format name wanted on every input; empty: the offered one
 
 		public:
 		explicit fake_instance(std::shared_ptr<fake_stats> s) : stats_(std::move(s)) {}
@@ -125,6 +130,14 @@ namespace fakes_detail {
 			pick_   = string_or(settings, "pick", "a");
 			throw_  = bool_or(settings, "throw", false);
 			fps_    = int_or(settings, "fps", 60);
+			wants_  = string_or(settings, "wants", "");
+		}
+		ref<knurbs::graph::format> wanted_format(std::string_view, const ref<knurbs::graph::format>& offered) override
+		{
+			if (wants_.empty() || !offered) {
+				return offered;
+			}
+			return knurbs::make<fake_format>(std::string(offered->type()), wants_);
 		}
 		void activate() override
 		{
@@ -208,8 +221,12 @@ class fake_add final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map& inputs) override
 		{
+			// Passes the format of its input on.
+			if (auto in = inputs.find("in"); in != inputs.end() && in->second) {
+				return {{"out", in->second}};
+			}
 			return {{"out", fmt("video-cpu")}};
 		}
 		value_map process(process_context& ctx) override
@@ -458,6 +475,96 @@ class fake_wait final : public fakes_detail::fake_type {
 	}
 };
 
+// video-cpu `in` (wants the format `wants`, default rgba) to video-cpu `out` (format `format`, default hdr).
+class fake_convert final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		void update(const knurbs::data& settings) override
+		{
+			fake_instance::update(settings);
+			format_ = fakes_detail::string_or(settings, "format", "hdr");
+			wants_  = fakes_detail::string_or(settings, "wants", "rgba");
+		}
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in"), "video-cpu")}};
+		}
+	};
+
+	public:
+	fake_convert() : fake_type("com.example.fake.convert", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+// Converts between fake formats with fake_convert nodes; refuses to convert to or from the format `refuse`.
+class fake_converter final : public knurbs::graph::converter {
+	std::string refuse_;
+
+	public:
+	explicit fake_converter(std::string refuse = {}) : refuse_(std::move(refuse)) {}
+	std::string node_type_id() const override
+	{
+		return "com.example.fake.convert";
+	}
+	ref<knurbs::data> settings(const knurbs::graph::format& from, const knurbs::graph::format& to) const override
+	{
+		auto* f = dynamic_cast<const fake_format*>(&from);
+		auto* t = dynamic_cast<const fake_format*>(&to);
+		if (!f || !t || f->name() == refuse_ || t->name() == refuse_) {
+			return {};
+		}
+		auto d = knurbs::data::create();
+		d->set_string("wants", f->name());
+		d->set_string("format", t->name());
+		return d;
+	}
+};
+
+// An output `out` of type video-gpu that reports a video-cpu format.
+class fake_wrong_type final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context&) override
+		{
+			++stats_->process;
+			return {};
+		}
+	};
+
+	public:
+	fake_wrong_type() : fake_type("com.example.fake.wrong-type", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({}, {fakes_detail::port("out", "video-gpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
 // --- numbers domain ---
 
 // Registers the domain com.example.numbers on `c` (char, short, int, long, half, float, double: class numeric;
@@ -667,4 +774,6 @@ inline void register_fakes(knurbs::core& c)
 	r.add(knurbs::make<fake_upload>());
 	r.add(knurbs::make<fake_gpu_sink>());
 	r.add(knurbs::make<fake_outputs>());
+	r.add(knurbs::make<fake_convert>());
+	r.add(knurbs::make<fake_wrong_type>());
 }

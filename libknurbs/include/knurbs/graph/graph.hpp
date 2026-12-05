@@ -90,6 +90,8 @@ namespace knurbs::graph {
 		std::optional<pin_id>   pin_of(const endpoint& e) const;
 	};
 
+	class plan;
+
 	// A graph of nodes of one domain. Thread-safe (one mutex). Every successful edit increments the revision once.
 	//
 	// Errors: an unknown node is error::not_found. An unknown port, an output used as an input or the other way
@@ -140,6 +142,13 @@ namespace knurbs::graph {
 		// Removes the wire into `input` (error::not_found when there is none). In an `auto_shrink` group, a slot left
 		// with no wires is removed, but never below `min`.
 		void disconnect(const endpoint& input);
+
+		// Fixes the format mismatches of `compiled` (a plan of this graph): for every mismatch whose input is still
+		// wired to the same output as in the plan, asks the domain's converter for the input's type and, when it returns
+		// settings, adds that converter node (with the settings key `auto-inserted` = true) between the two, all in one
+		// edit. Mismatches without a converter, or with empty settings, are left alone. Returns the inserted nodes; the
+		// caller compiles again.
+		std::vector<node_id> insert_conversions(const plan& compiled);
 
 		// `name` must be a valid key.
 		void publish(const endpoint& output, std::string_view name);

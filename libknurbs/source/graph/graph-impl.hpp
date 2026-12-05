@@ -146,6 +146,7 @@ namespace knurbs::graph::detail {
 		pin_id   pin(const endpoint& e) const;
 		endpoint endpoint_of(pin_id id) const;
 
+		std::vector<node_id>       insert_conversions(const plan& compiled);
 		std::vector<node_id>       connect(const endpoint& output, const endpoint& input);
 		void                       disconnect(const endpoint& input);
 		void                       publish(const endpoint& output, std::string_view name);

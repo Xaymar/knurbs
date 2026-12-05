@@ -6,6 +6,7 @@
 #include "knurbs/error.hpp"
 #include "knurbs/naming.hpp"
 #include "knurbs/registry.hpp"
+#include "plan-impl.hpp"
 #include "typing.hpp"
 
 namespace knurbs::graph {
@@ -575,6 +576,72 @@ namespace knurbs::graph {
 			return inserted;
 		}
 
+		std::vector<node_id> graph_impl::insert_conversions(const plan& compiled)
+		{
+			auto&           from_plan = static_cast<const plan_impl&>(compiled);
+			std::lock_guard guard(mutex_);
+			std::vector<node_id> inserted;
+			for (const format_mismatch& m : from_plan.mismatch_list) {
+				auto in_pin = from_plan.snap->pin_of(m.input);
+				if (!in_pin || !m.offered || !m.wanted) {
+					continue;
+				}
+				// The wire the plan was compiled with; it has to be there still.
+				const wire_record* compiled_wire = nullptr;
+				for (auto& w : from_plan.snap->wires()) {
+					if (w.to == *in_pin) {
+						compiled_wire = &w;
+						break;
+					}
+				}
+				if (!compiled_wire) {
+					continue;
+				}
+				auto wire = std::ranges::find_if(state_.wires, [&](const wire_record& w) { return w.to == *in_pin; });
+				if (wire == state_.wires.end() || wire->from != compiled_wire->from) {
+					continue;
+				}
+				auto owner = state_.pin_owner.find(*in_pin);
+				if (owner == state_.pin_owner.end()) {
+					continue;
+				}
+				const node_state& consumer = state_.nodes.at(owner->second);
+				auto              type     = resolved_type(consumer, consumer.pins.at(*in_pin).type);
+				if (!type) {
+					continue;
+				}
+				ref<converter> conv = domain_->converter_for(*type);
+				if (!conv) {
+					continue;
+				}
+				ref<data> settings;
+				try {
+					settings = conv->settings(*m.offered, *m.wanted);
+				} catch (...) {
+					// A converter that throws can't fix this wire.
+				}
+				if (!settings) {
+					continue;
+				}
+				settings = settings->clone();
+				settings->set_bool("auto-inserted", true);
+				node_state node  = make_node(conv->node_type_id(), settings);
+				node_id    id    = node.id;
+				pin_id     from  = wire->from;
+				pin_id     to    = *in_pin;
+				insert_node(std::move(node));
+				pin_id conv_in  = materialize(resolve({id, "in"}, mode::connect, false));
+				pin_id conv_out = materialize(resolve({id, "out"}, mode::connect, true));
+				*wire           = {from, conv_in};
+				state_.wires.push_back({conv_out, to});
+				inserted.push_back(id);
+			}
+			if (!inserted.empty()) {
+				bump();
+			}
+			return inserted;
+		}
+
 		void graph_impl::disconnect(const endpoint& input)
 		{
 			std::lock_guard guard(mutex_);
@@ -915,6 +982,11 @@ namespace knurbs::graph {
 	void graph::unpublish(std::string_view name)
 	{
 		impl(*this).unpublish(name);
+	}
+
+	std::vector<node_id> graph::insert_conversions(const plan& compiled)
+	{
+		return impl(*this).insert_conversions(compiled);
 	}
 
 	std::optional<std::string> graph::port_type(const endpoint& e) const
