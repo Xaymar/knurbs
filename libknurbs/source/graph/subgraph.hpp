@@ -14,9 +14,10 @@ namespace knurbs::graph::detail {
 	inline constexpr const char* repeat_type_id  = "com.xaymar.knurbs.graph.repeat";
 	inline constexpr const char* collect_type_id = "com.xaymar.knurbs.graph.collect";
 
-	// A graph held as data, in the shape of the graph files: `nodes` (objects with `id`, `type`, `version`, `settings`,
-	// `bound` (type variable -> type ID), `slots` (objects with `id`, `group`, `settings`) and `pins` (objects with
-	// `id`, `key`, `output`)) and `wires` (objects with `from` and `to`, both pin IDs). IDs are canonical UUID strings.
+	// A graph held as data, in the shape of the graph files (see graph-parse.hpp, graph_shape::inner): `nodes` (objects
+	// with `id`, `type`, `version`, `settings`, `bound` (type variable -> type ID), `slots` (objects with `id`, `group`,
+	// `settings`) and `pins` (objects with `id`, `key`, `output`)) and `wires` (objects with `from` and `to`, both pin
+	// IDs). IDs are canonical UUID strings.
 	struct subgraph {
 		std::vector<node_record> nodes;
 		std::vector<wire_record> wires;

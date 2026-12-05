@@ -846,10 +846,11 @@ namespace knurbs::graph {
 				const node_state& n = state_.nodes.at(id);
 				node_record       r{n.id, n.type_id, n.type_version, n.settings->clone(), {}, {}, n.bound, n.missing};
 				auto add_pin_record = [&](pin_id pin) {
-					std::string key = key_of(n, n.pins.at(pin));
+					const pin_state& state = n.pins.at(pin);
+					std::string      key   = key_of(n, state);
 					s->endpoints_.emplace(pin, endpoint{n.id, key});
 					s->pins_.emplace(std::pair{n.id, key}, pin);
-					r.pins.push_back(pin_record{pin, std::move(key), n.pins.at(pin).output});
+					r.pins.push_back(pin_record{pin, std::move(key), state.output, state.port, state.in_slot ? state.slot : slot_id()});
 				};
 				for (pin_id pin : n.single_pins) {
 					add_pin_record(pin);

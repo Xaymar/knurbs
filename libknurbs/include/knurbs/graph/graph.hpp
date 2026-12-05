@@ -43,6 +43,8 @@ namespace knurbs::graph {
 		pin_id      id;
 		std::string key; // the port key at the slot's current position
 		bool        output;
+		std::string port; // the port name, without group and slot
+		slot_id     slot; // the slot the pin belongs to; nil for the pin of a single port
 	};
 
 	struct slot_record {

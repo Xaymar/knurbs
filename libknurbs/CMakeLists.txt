@@ -67,6 +67,8 @@ target_sources(
     source/graph/executor-impl.hpp
     source/graph/executor.cpp
     source/graph/graph-impl.hpp
+    source/graph/graph-parse.cpp
+    source/graph/graph-parse.hpp
     source/graph/graph.cpp
     source/graph/instance-holder.cpp
     source/graph/instance-holder.hpp
