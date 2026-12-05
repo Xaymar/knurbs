@@ -109,8 +109,8 @@ namespace knurbs::graph {
 
 		} // namespace
 
-		executor_impl::executor_impl(ref<core> c, ref<instance_store> store, options opts)
-			: core_(c), destruction_(c->destruction_queue()), logger_(c->logger()), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
+		executor_impl::executor_impl(const ref<core>& c, options opts)
+			: destruction_(c->destruction_queue()), logger_(c->logger()), history_(std::max<std::uint32_t>(opts.history, 1))
 		{
 			options_ = std::move(opts);
 
@@ -959,7 +959,8 @@ namespace knurbs::graph {
 		if (!store) {
 			throw error::invalid_argument("executor: null instance store");
 		}
-		return make<detail::executor_impl>(std::move(c), std::move(store), std::move(opts));
+		// The plans carry the instances they took from the store: the executor runs those and needs no store of its own.
+		return make<detail::executor_impl>(c, std::move(opts));
 	}
 
 	void executor::set_plan(ref<plan> p)

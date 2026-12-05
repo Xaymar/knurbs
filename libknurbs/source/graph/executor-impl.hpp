@@ -207,12 +207,10 @@ namespace knurbs::graph::detail {
 	class executor_impl final : public executor {
 		friend struct level_job;
 
-		weak<core>              core_;
 		ref<thread::task_queue> destruction_; // the core's destruction queue
 		ref<log::logger>        logger_;
-		ref<instance_store> store_;
-		options             options_;
-		std::size_t         history_;
+		options                 options_;
+		std::size_t             history_;
 
 		mutable std::mutex                   mutex_;
 		ref<prepared_plan>                   current_;
@@ -291,7 +289,7 @@ namespace knurbs::graph::detail {
 		void destroy() noexcept override;
 
 		public:
-		executor_impl(ref<core> c, ref<instance_store> store, options opts);
+		executor_impl(const ref<core>& c, options opts);
 
 		void                     set_plan(ref<plan> p);
 		void                     tick(node_id root, timestamp t);
