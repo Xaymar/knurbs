@@ -15,7 +15,7 @@ namespace knurbs::graph::detail {
 		// Nobody else holds it: no call is in flight. Activated and never deactivated (the executor went away, or the
 		// node failed): deactivated now, here on the destruction queue.
 		if (instance && life_ == life_state::active) {
-			deactivate_retired();
+			deactivate_retired("an instance that was let go of");
 		}
 	}
 
@@ -112,21 +112,24 @@ namespace knurbs::graph::detail {
 	bool instance_holder::claim_idle() noexcept
 	{
 		std::lock_guard guard(lock_);
-		if (retired_ || life_ != life_state::active || in_flight_ > 0) {
+		if (retired_ || failed_ || life_ != life_state::active || in_flight_ > 0) {
 			return false;
 		}
 		life_ = life_state::deactivating;
 		return true;
 	}
 
-	void instance_holder::forget_activation() noexcept
+	bool instance_holder::mark_failed() noexcept
 	{
 		std::lock_guard guard(lock_);
-		if (life_ == life_state::active) {
-			life_ = life_state::inactive;
-		} else if (life_ == life_state::updating && resume_ == life_state::active) {
-			resume_ = life_state::inactive;
-		}
+		failed_ = true;
+		return retire_due();
+	}
+
+	void instance_holder::clear_failure() noexcept
+	{
+		std::lock_guard guard(lock_);
+		failed_ = false;
 	}
 
 	bool instance_holder::set_current(bool current) noexcept
@@ -138,7 +141,7 @@ namespace knurbs::graph::detail {
 
 	bool instance_holder::retire_due() noexcept
 	{
-		if (!retired_ || life_ != life_state::active || in_flight_ > 0 || retire_pending_) {
+		if ((!retired_ && !failed_) || life_ != life_state::active || in_flight_ > 0 || retire_pending_) {
 			return false;
 		}
 		retire_pending_ = true;
@@ -160,28 +163,34 @@ namespace knurbs::graph::detail {
 
 	void instance_holder::run_retire() noexcept
 	{
+		const char* what = "a replaced instance";
 		{
 			std::lock_guard guard(lock_);
 			retire_pending_ = false;
-			// It may have become current again, or a call may have started meanwhile (that one's end() comes back here).
-			if (!retired_ || life_ != life_state::active || in_flight_ > 0) {
+			// It may have become current again (or re-enabled), or a call may have started meanwhile (that one's end()
+			// comes back here).
+			if ((!retired_ && !failed_) || life_ != life_state::active || in_flight_ > 0) {
 				return;
+			}
+			if (!retired_) {
+				what = "a failed instance";
 			}
 			life_ = life_state::deactivating;
 		}
-		deactivate_retired();
+		deactivate_retired(what);
 		finish_transition(true);
 	}
 
-	void instance_holder::deactivate_retired() noexcept
+	void instance_holder::deactivate_retired(const char* what) noexcept
 	{
-		// A throw cannot disable the node: it belongs to the instance that took this one's place (or it left the plan).
+		// A throw cannot disable the node: it belongs to the instance that took this one's place, it left the plan, or it
+		// is disabled already.
 		try {
 			instance->deactivate();
 		} catch (const std::exception& e) {
 			if (logger_) {
 				try {
-					logger_->write(log::level::warning, "graph: node " + node.to_string() + ": deactivate() of a replaced instance threw: " + e.what());
+					logger_->write(log::level::warning, "graph: node " + node.to_string() + ": deactivate() of " + what + " threw: " + e.what());
 				} catch (...) {
 				}
 			}

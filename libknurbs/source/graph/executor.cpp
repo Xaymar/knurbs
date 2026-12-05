@@ -219,8 +219,8 @@ namespace knurbs::graph {
 				bool reenabled   = false;
 				n->settings_gen  = n->state->settle(n->settings_json, reenabled);
 				if (reenabled && n->holder) {
-					// A node that threw got no deactivate(): its instance activates again.
-					n->holder->forget_activation();
+					// A node that threw was deactivated (or is about to be): its instance activates again.
+					n->holder->clear_failure();
 				}
 				for (auto& pin : rec.pins) {
 					if (pin.output) {

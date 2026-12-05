@@ -46,8 +46,10 @@ namespace knurbs::graph {
 	//
 	// Lifecycle: calls into one instance are ordered activate, process*, deactivate, activate, ... An instance gets
 	// activate() before its first process (and the first one after a deactivate()). It gets deactivate() when no root
-	// has used it for longer than the slowest root's period (checked at tick boundaries, on whichever thread ticks), or
-	// when a plan swap retired it (see set_plan); a deactivate() waits for the instance's processes in flight. The
+	// has used it for longer than the slowest root's period (checked at tick boundaries, on whichever thread ticks), when
+	// a plan swap retired it (see set_plan), or when its node threw (see below): a deactivate() waits for the
+	// instance's processes in flight, and the last two run on the core's destruction queue. A node that threw in
+	// activate() is not activated, and gets no deactivate(). The
 	// lifecycle is per instance: an instance that replaced another one of its node activates and runs without waiting
 	// for the old one to be deactivated, so two instances of one node may briefly overlap across a swap (the old one
 	// finishing the processes of ticks that started before it, the new one starting). A tick never waits for the
@@ -73,9 +75,10 @@ namespace knurbs::graph {
 	//
 	// Plugin code is never called with an executor lock held, and every call into a node is guarded: a node whose
 	// update, process, activate or active_inputs throws is disabled (logged once at level::error as
-	// "graph: node <id> (<type id>) disabled: <what>", listed by disabled()), and its outputs give the fallback value.
-	// So is one whose deactivate() throws when the node idled; a throw from deactivate() of a retired instance is only
-	// logged at level::warning, since the node now belongs to the instance that replaced it.
+	// "graph: node <id> (<type id>) disabled: <what>", listed by disabled()), and its outputs give the fallback value;
+	// its instance, if activated, gets deactivate() once the calls in flight are done. So is one whose deactivate()
+	// throws when the node idled; a throw from deactivate() of a retired instance, or of the instance of a node that
+	// threw, is only logged at level::warning (the node belongs to another instance, or is disabled already).
 	class KNURBS_API executor : public object {
 		// Only created by create().
 		executor() noexcept = default;
@@ -142,7 +145,7 @@ namespace knurbs::graph {
 		// The nodes that do not run, with the reason: those the plan disabled (plan::disabled(), including a throw from
 		// create(), wanted_format() or output_formats() while compiling) and those that threw while running (update,
 		// process, activate, active_inputs, deactivate). A node that threw is re-enabled by a plan in which its settings
-		// differ from the plan it failed under.
+		// differ from the plan it failed under; its instance then activates again before it runs.
 		std::vector<diagnostic> disabled() const;
 	};
 

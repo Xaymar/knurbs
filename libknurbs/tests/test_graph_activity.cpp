@@ -857,6 +857,48 @@ static void test_replaced_instance_deactivated(void**)
 	assert_true((calls_of(*f.events, "s:") == std::vector<std::string>{"s:activate", "s:process"}));
 }
 
+// A node that fails while activated gets deactivate() once its calls in flight are done (on the destruction queue),
+// so activate and deactivate stay paired; re-enabled, it activates afresh.
+static void test_failed_node_deactivated(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    thr = f.node(throw_id, fixture::with_bool("throw", false));
+	auto    fr  = f.node(fragile_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {thr, "in"});
+	f.g->connect({thr, "out"}, {fr, "in"});
+	f.g->connect({fr, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	assert_int_equal(f.stat(throw_id, &fake_stats::activate), 1);
+	assert_int_equal(f.stat(fragile_id, &fake_stats::activate), 1);
+
+	// process() throws, update() throws: both nodes fail while activated.
+	f.g->set_settings(thr, fixture::with_bool("throw", true));
+	f.g->set_settings(fr, fixture::with_bool("bad-update", true));
+	f.compile_now();
+	f.exec->tick(snk, at(1));
+	f.exec->tick(snk, at(2));
+	f.c->destruction_queue()->flush();
+	assert_int_equal(f.exec->disabled().size(), 2);
+	assert_int_equal(f.stat(throw_id, &fake_stats::deactivate), 1);
+	assert_int_equal(f.stat(fragile_id, &fake_stats::deactivate), 1);
+
+	// Re-enabled: activated again before they run.
+	f.g->set_settings(thr, fixture::with_bool("throw", false));
+	f.g->set_settings(fr, data::create());
+	f.compile_now();
+	f.exec->tick(snk, at(3));
+	f.c->destruction_queue()->flush();
+	assert_true(f.exec->disabled().empty());
+	assert_int_equal(f.stat(throw_id, &fake_stats::activate), 2);
+	assert_int_equal(f.stat(fragile_id, &fake_stats::activate), 2);
+	assert_int_equal(f.stat(throw_id, &fake_stats::deactivate), 1);
+	assert_int_equal(f.stat(fragile_id, &fake_stats::deactivate), 1);
+	assert_int_equal(f.errors().size(), 2);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -869,6 +911,7 @@ int main()
 		cmocka_unit_test(test_failing_active_inputs_disables),
 		cmocka_unit_test(test_plan_level_failures_listed),
 		cmocka_unit_test(test_update_failure_disables),
+		cmocka_unit_test(test_failed_node_deactivated),
 		cmocka_unit_test(test_keep_active_result_not_passed),
 		cmocka_unit_test(test_keep_active_non_bool),
 		cmocka_unit_test(test_process_waits_for_activate),

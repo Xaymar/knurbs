@@ -53,16 +53,19 @@ namespace knurbs::graph::detail {
 		void finish_transition(bool ok) noexcept;
 		// Ends the update begun by begin(), whether update() returned or threw (the node is disabled then).
 		void finish_update() noexcept;
-		// Claims deactivate() of an activated instance that is not retired and has no call in flight.
+		// Claims deactivate() of an activated instance that is neither retired nor failed and has no call in flight.
 		bool claim_idle() noexcept;
-		// Forgets an activation without a deactivate() (of a node that threw: it activates again once re-enabled).
-		void forget_activation() noexcept;
+		// The node threw: the instance is deactivated like a retired one (on the destruction queue, once no call is in
+		// flight), best effort. Returns true when the caller has to call retire() once it holds no lock.
+		bool mark_failed() noexcept;
+		// The node was re-enabled: the instance activates again before its next process (if it was deactivated).
+		void clear_failure() noexcept;
 
 		// Marks the instance as run by the current plan, or retired from it. Returns true when the caller has to call
 		// retire() once it holds no lock (the instance is activated and idle).
 		bool set_current(bool current) noexcept;
-		// Has a retired, activated instance deactivated on the destruction queue (on the calling thread once the queue
-		// is stopped). A call that is still in flight does it when it ends instead.
+		// Has a retired (or failed), activated instance deactivated on the destruction queue (on the calling thread once
+		// the queue is stopped). A call that is still in flight does it when it ends instead.
 		void retire() noexcept;
 
 		private:
@@ -83,6 +86,7 @@ namespace knurbs::graph::detail {
 		std::uint32_t           in_flight_       = 0;
 		std::uint32_t           updates_waiting_ = 0; // for the calls in flight to end; no call starts meanwhile
 		bool                    retired_         = false;
+		bool                    failed_          = false; // the node threw (see mark_failed)
 		bool                    retire_pending_  = false; // a retire task is queued
 		std::uint64_t           applied_seq_     = 0;     // the plan whose settings the instance has (0: create())
 		std::string             applied_json_;
@@ -91,11 +95,11 @@ namespace knurbs::graph::detail {
 
 		// Under lock_: true when a retire task is due now (and marks it queued).
 		bool retire_due() noexcept;
-		// On the destruction queue: deactivates the instance if it is still retired, activated and idle.
+		// On the destruction queue: deactivates the instance if it is still retired (or failed), activated and idle.
 		void run_retire() noexcept;
 		// Calls deactivate() on the instance with no lock held; a throw is logged at level::warning, since the node now
-		// belongs to another instance (or left the plan).
-		void deactivate_retired() noexcept;
+		// belongs to another instance, left the plan or is disabled already. `what` says which instance it is.
+		void deactivate_retired(const char* what) noexcept;
 	};
 
 } // namespace knurbs::graph::detail

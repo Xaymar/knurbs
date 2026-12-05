@@ -18,11 +18,15 @@ namespace knurbs::graph::detail {
 	template<class R>
 	using dispatch_result = std::conditional_t<std::is_void_v<R>, bool, std::optional<R>>;
 
-	// Disables the node and logs it, once per failure, at level::error. No executor lock may be held.
+	// Disables the node and logs it, once per failure, at level::error; its instance is deactivated once no call is in
+	// flight (see instance_holder::mark_failed). No executor lock may be held.
 	inline void fail_node(exec_node& n, const char* what) noexcept
 	{
 		if (!n.state->fail(what, n.settings_gen)) {
 			return;
+		}
+		if (n.holder && n.holder->mark_failed()) {
+			n.holder->retire();
 		}
 		if (n.logger) {
 			try {

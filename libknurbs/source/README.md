@@ -35,10 +35,10 @@ Details:
   `plan_activity()`, `enter_instance()` and the `level_job` run between those sections with nothing held.
   `node_runtime::enter/leave` and `fail()`/`is_failed()` take only the state's lock.
 - `set_plan()`: `plan_lock_`, then `prepare()` (which takes `mutex_` alone to create states, then the state lock for
-  `settle`/`result_generation`, and the holder lock for `forget_activation`), then `plan_lock_` + `mutex_` to swap
+  `settle`/`result_generation`, and the holder lock for `clear_failure`), then `plan_lock_` + `mutex_` to swap
   `current_` and mark holders current or retired (`set_current`, which takes the holder lock). The instances that need
   `retire()` are collected and retired after both locks are gone; `old` is released then too.
-- `instance_holder`: `begin`, `end`, `finish_*`, `claim_idle`, `set_current` and `forget_activation` hold `lock_` only
+- `instance_holder`: `begin`, `end`, `finish_*`, `claim_idle`, `set_current`, `mark_failed` and `clear_failure` hold `lock_` only
   for state changes; `activate`, `update` and `deactivate` run between `begin()`/`claim_idle()` and `finish_*()` with
   `lock_` released, the `life_` state (`activating`, `updating`, `deactivating`) excludes other callers. `retire()`
   posts to the destruction queue (or runs inline once it is stopped) after `lock_` is gone.
