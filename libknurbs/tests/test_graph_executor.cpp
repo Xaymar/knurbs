@@ -500,15 +500,14 @@ static void test_timings(void**)
 	f.g->connect({wait, "out"}, {snk, "in"});
 	f.compile_now();
 
-	auto        gate = f.type<fake_wait>(wait_id).gate;
-	std::thread release([gate] {
-		std::this_thread::sleep_for(std::chrono::milliseconds(5));
-		gate->count_down();
-	});
+	// The node itself takes at least 5 ms, so the bound below does not depend on when another thread runs.
+	auto& wait_type = f.type<fake_wait>(wait_id);
+	wait_type.gate->count_down();
+	wait_type.delay_ms->store(5);
 	auto start = std::chrono::steady_clock::now();
 	f.exec->tick(snk, 0);
 	auto elapsed = std::chrono::steady_clock::now() - start;
-	release.join();
+	wait_type.delay_ms->store(0);
 
 	auto timings = f.exec->timings();
 	assert_true(std::ranges::is_sorted(timings, {}, &executor::node_timing::node));

@@ -161,7 +161,16 @@ namespace knurbs::graph {
 				n->instance      = store_->find(rec.id);
 				n->state         = states.at(rec.id);
 				n->breaks_cycles = impl.breakers.contains(rec.id);
-				n->keep_active   = rec.settings && rec.settings->has("keep-active") && rec.settings->get_bool("keep-active");
+				if (rec.settings && rec.settings->has("keep-active")) {
+					try {
+						n->keep_active = rec.settings->get_bool("keep-active");
+					} catch (const std::exception&) {
+						// Not a bool: the node is not kept active.
+						if (logger_) {
+							logger_->write(log::level::warning, "graph: node " + rec.id.to_string() + " (" + rec.type_id + "): setting keep-active is not a bool, ignored");
+						}
+					}
+				}
 				n->logger        = logger_;
 				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string(), dropped);
 				for (auto& pin : rec.pins) {

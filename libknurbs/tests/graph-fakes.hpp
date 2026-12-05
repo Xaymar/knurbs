@@ -3,11 +3,13 @@
 // Fake formats, domains and node types for the graph tests.
 
 #include <atomic>
+#include <chrono>
 #include <latch>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -445,10 +447,13 @@ class fake_throw final : public fakes_detail::fake_type {
 // process() waits on `gate` (count it down from the test to release every call).
 class fake_wait final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
-		std::shared_ptr<std::latch> gate_;
+		std::shared_ptr<std::latch>       gate_;
+		std::shared_ptr<std::atomic<int>> delay_ms_;
 
 		public:
-		instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::latch> g) : fake_instance(std::move(s)), gate_(std::move(g)) {}
+		instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::latch> g, std::shared_ptr<std::atomic<int>> d)
+			: fake_instance(std::move(s)), gate_(std::move(g)), delay_ms_(std::move(d))
+		{}
 		format_map output_formats(const format_map&) override
 		{
 			return {{"out", fmt("video-cpu")}};
@@ -457,12 +462,17 @@ class fake_wait final : public fakes_detail::fake_type {
 		{
 			++stats_->process;
 			gate_->wait();
+			// A run that takes at least this long, whatever the scheduling of other threads.
+			if (int ms = delay_ms_->load(); ms > 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+			}
 			return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in"), "video-cpu")}};
 		}
 	};
 
 	public:
-	std::shared_ptr<std::latch> gate = std::make_shared<std::latch>(1);
+	std::shared_ptr<std::latch>       gate     = std::make_shared<std::latch>(1);
+	std::shared_ptr<std::atomic<int>> delay_ms = std::make_shared<std::atomic<int>>(0);
 
 	fake_wait() : fake_type("com.example.fake.wait", fakes_detail::pipeline_id) {}
 	port_set ports(const knurbs::data&) const override
@@ -471,7 +481,7 @@ class fake_wait final : public fakes_detail::fake_type {
 	}
 	ref<node_instance> create(const knurbs::data& settings) const override
 	{
-		auto inst = knurbs::make<instance>(stats, gate);
+		auto inst = knurbs::make<instance>(stats, gate, delay_ms);
 		inst->update(settings);
 		return inst;
 	}

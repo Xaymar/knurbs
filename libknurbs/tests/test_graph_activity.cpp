@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@ namespace {
 	constexpr const char* probe_a_id = "com.example.probe-a";
 	constexpr const char* probe_b_id = "com.example.probe-b";
 	constexpr const char* fragile_id = "com.example.fragile";
+	constexpr const char* spy_id     = "com.example.spy-switch";
 
 	// The calls a probe saw, in order, as "<name>:<call>".
 	struct event_log {
@@ -151,6 +153,51 @@ namespace {
 		}
 	};
 
+	// A switch that records the keys of the inputs it was given.
+	class spy_switch final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<std::atomic<int>> leaked_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::atomic<int>> leaked) : fake_instance(std::move(s)), leaked_(std::move(leaked)) {}
+			format_map output_formats(const format_map&) override
+			{
+				return {{"out", fmt("video-cpu")}};
+			}
+			std::vector<std::string> active_inputs(const tick_info&) const override
+			{
+				return {pick_};
+			}
+			value_map process(process_context& ctx) override
+			{
+				++stats_->process;
+				// Every input but the picked one must be absent.
+				for (auto& [key, v] : ctx.inputs()) {
+					if (key != pick_) {
+						++*leaked_;
+					}
+				}
+				return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), pick_), "video-cpu")}};
+			}
+		};
+
+		public:
+		std::shared_ptr<std::atomic<int>> leaked = std::make_shared<std::atomic<int>>(0);
+
+		spy_switch() : fake_type("com.example.spy-switch", fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single(
+				{fakes_detail::port("a", "video-cpu"), fakes_detail::port("b", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, leaked);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
 	struct fixture {
 		std::vector<std::pair<knurbs::log::level, std::string>> logged;
 		std::mutex                                              log_lock;
@@ -171,6 +218,7 @@ namespace {
 			register_fakes(*c);
 			c->registry().add(knurbs::make<probe>(probe_a_id, "a", events));
 			c->registry().add(knurbs::make<probe>(probe_b_id, "b", events));
+			c->registry().add(knurbs::make<spy_switch>());
 			c->registry().add(knurbs::make<fragile>());
 			g    = graph::create(c, fakes_detail::pipeline_id);
 			exec = executor::create(c, store, {});
@@ -491,6 +539,55 @@ static void test_plan_level_failures_listed(void**)
 	assert_int_equal(f.runs(fragile_id), 1);
 }
 
+// keep-active: the node's result must not reach inputs the consumer did not ask for.
+static void test_keep_active_result_not_passed(void**)
+{
+	fixture f;
+	auto    a   = f.node(probe_a_id);
+	auto    b   = f.node(probe_b_id, fixture::with_bool("keep-active", true));
+	auto    sw  = f.node(spy_id, fixture::with_string("pick", "a"));
+	auto    snk = f.sink();
+	f.g->connect({a, "out"}, {sw, "a"});
+	f.g->connect({b, "out"}, {sw, "b"});
+	f.g->connect({sw, "out"}, {snk, "in"});
+	f.compile_now();
+
+	for (std::int64_t k = 0; k < 10; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	assert_int_equal(f.events->count("b:process"), 10); // it did run (and was kept)
+	assert_int_equal(f.runs(spy_id), 10);
+	assert_int_equal(dynamic_cast<spy_switch&>(*f.c->registry().find(spy_id)).leaked->load(), 0);
+	// The spy does see the input when it asks for it.
+	f.g->set_settings(sw, fixture::with_string("pick", "b"));
+	f.compile_now();
+	f.exec->tick(snk, at(10));
+	assert_int_equal(f.recorded().back().second, 11);
+	assert_int_equal(dynamic_cast<spy_switch&>(*f.c->registry().find(spy_id)).leaked->load(), 0);
+}
+
+// A non-bool keep-active is treated as false and reported, not thrown from set_plan.
+static void test_keep_active_non_bool(void**)
+{
+	fixture f;
+	auto    a   = f.node(probe_a_id);
+	auto    b   = f.node(probe_b_id, fixture::with_string("keep-active", "yes"));
+	auto    sw  = f.node(switch_id, fixture::with_string("pick", "a"));
+	auto    snk = f.sink();
+	f.g->connect({a, "out"}, {sw, "a"});
+	f.g->connect({b, "out"}, {sw, "b"});
+	f.g->connect({sw, "out"}, {snk, "in"});
+	f.compile_now();
+	for (std::int64_t k = 0; k < 3; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	assert_int_equal(f.events->count("b:process"), 0);
+	assert_int_equal(f.events->count("a:process"), 3);
+	assert_int_equal(f.exec->disabled().size(), 0);
+	std::lock_guard guard(f.log_lock);
+	assert_int_equal(std::ranges::count_if(f.logged, [&](auto& l) { return l.first == knurbs::log::level::warning && l.second.find("keep-active") != std::string::npos; }), 1);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -502,6 +599,8 @@ int main()
 		cmocka_unit_test(test_reenable_on_settings_change),
 		cmocka_unit_test(test_failing_active_inputs_disables),
 		cmocka_unit_test(test_plan_level_failures_listed),
+		cmocka_unit_test(test_keep_active_result_not_passed),
+		cmocka_unit_test(test_keep_active_non_bool),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
