@@ -788,6 +788,8 @@ static void test_removed_node_deactivated(void**)
 	f.g->remove_node(snk1);
 	f.g->remove_node(a);
 	f.compile_now();
+	// The destruction queue deactivates instances that left the plan.
+	f.c->destruction_queue()->flush();
 	assert_true((calls_of(*f.events, "a:") == std::vector<std::string>{"a:activate", "a:process", "a:deactivate"}));
 	f.exec->tick(snk2, at(1));
 	assert_true((calls_of(*f.events, "b:") == std::vector<std::string>{"b:activate", "b:process", "b:process"}));

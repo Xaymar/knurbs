@@ -36,7 +36,9 @@ namespace knurbs::graph {
 		std::size_t   max_steps        = 4096;
 	};
 
-	// Compiles `snap` into a plan. Instances are taken from `store` (and created in it for new nodes).
+	// Compiles `snap` into a plan. Instances are taken from `store` (and created in it for new nodes); the plan holds the
+	// instances of its enabled nodes, and the store forgets the instances of nodes that are not in `snap` any more. An
+	// existing instance whose settings changed is update()d here, possibly while a running plan calls its process().
 	//
 	// Nodes whose type is missing, whose required input is unconnected or fed only by disabled nodes, or whose type
 	// throws while being asked for its ports or instance, are disabled with a diagnostic; that propagates downstream

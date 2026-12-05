@@ -41,10 +41,9 @@ namespace knurbs::graph {
 			return true;
 		}
 
-		std::uint64_t node_runtime::settle(std::string json, const ref<node_instance>& instance)
+		std::uint64_t node_runtime::settle(std::string json)
 		{
 			std::lock_guard guard(lock);
-			current = instance;
 			if (settings_gen == 0 || json != settings_json) {
 				settings_json = std::move(json);
 				++settings_gen;
@@ -61,10 +60,12 @@ namespace knurbs::graph {
 			return settings_gen;
 		}
 
-		void node_runtime::leave_plan()
+		void node_runtime::make_current(const ref<node_instance>& instance, std::vector<ref<node_instance>>& dropped)
 		{
 			std::lock_guard guard(lock);
-			current = {};
+			if (current.get() != instance.get()) {
+				dropped.push_back(std::exchange(current, instance));
+			}
 		}
 
 		void node_runtime::enter(timestamp t) noexcept
@@ -80,7 +81,7 @@ namespace knurbs::graph {
 			--users;
 		}
 
-		node_runtime::step node_runtime::begin_process(const ref<node_instance>& instance, ref<node_instance>& old)
+		node_runtime::step node_runtime::begin_process(const ref<node_instance>& instance)
 		{
 			std::unique_lock guard(lock);
 			for (;;) {
@@ -100,14 +101,10 @@ namespace knurbs::graph {
 					if (current.get() != instance.get()) {
 						return step::skip; // `instance` was replaced and its deactivate() is due
 					}
-					// Another instance is activated: it goes first, after its processes.
-					if (in_flight > 0) {
-						life_changed.wait(guard);
-						continue;
-					}
-					old  = life_instance;
-					life = life_state::deactivating;
-					return step::deactivate;
+					// An instance that `instance` replaced is still activated: the destruction queue deactivates it
+					// (after its processes), then `instance` activates.
+					life_changed.wait(guard);
+					continue;
 				case life_state::inactive:
 					if (current.get() != instance.get()) {
 						return step::skip;
@@ -141,7 +138,7 @@ namespace knurbs::graph {
 		bool node_runtime::claim_idle(const ref<node_instance>& instance, timestamp limit)
 		{
 			std::lock_guard guard(lock);
-			if (!instance || life != life_state::active || life_instance.get() != instance.get() || in_flight > 0 || users > 0 || last_active >= limit) {
+			if (!instance || life != life_state::active || life_instance.get() != instance.get() || current.get() != instance.get() || in_flight > 0 || users > 0 || last_active >= limit) {
 				return false;
 			}
 			life = life_state::deactivating;
@@ -152,11 +149,16 @@ namespace knurbs::graph {
 		{
 			std::unique_lock guard(lock);
 			for (;;) {
+				// Another instance (or none) is activated: `instance` is not, and never will be again (it is not current),
+				// so there is nothing to wait for; in particular not for the processes of the instance that replaced it.
+				if (!instance || life_instance.get() != instance.get()) {
+					return false;
+				}
 				if (life == life_state::activating || life == life_state::deactivating || (life == life_state::active && in_flight > 0)) {
 					life_changed.wait(guard);
 					continue;
 				}
-				if (life != life_state::active || life_instance.get() != instance.get()) {
+				if (life != life_state::active) {
 					return false;
 				}
 				life = life_state::deactivating;
@@ -196,8 +198,20 @@ namespace knurbs::graph {
 
 		} // namespace
 
+		executor_impl::garbage::~garbage()
+		{
+			if (instances.empty() || !queue) {
+				return;
+			}
+			try {
+				queue->post([list = std::move(instances)]() mutable { list.clear(); });
+			} catch (...) {
+				// The queue is stopped (or out of memory): released here.
+			}
+		}
+
 		executor_impl::executor_impl(ref<core> c, ref<instance_store> store, options opts)
-			: core_(c), logger_(c->logger()), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
+			: core_(c), destruction_(c->destruction_queue()), logger_(c->logger()), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
 		{
 			options_ = std::move(opts);
 
@@ -243,7 +257,8 @@ namespace knurbs::graph {
 				}
 			}
 
-			auto result    = make<prepared_plan>();
+			// Deleted on the destruction queue (inline once the core has shut down and the queue is stopped).
+			auto result    = make<prepared_plan>(destruction_);
 			result->source = p;
 			for (auto& rec : snap.nodes()) {
 				if (!enabled.contains(rec.id)) {
@@ -253,7 +268,9 @@ namespace knurbs::graph {
 				n->id            = rec.id;
 				n->type_id       = rec.type_id;
 				n->record        = &rec;
-				n->instance      = store_->find(rec.id);
+				if (auto i = impl.instances.find(rec.id); i != impl.instances.end()) {
+					n->instance = i->second;
+				}
 				n->state         = states.at(rec.id);
 				n->breaks_cycles = impl.breakers.contains(rec.id);
 				if (rec.settings && rec.settings->has("keep-active")) {
@@ -267,7 +284,7 @@ namespace knurbs::graph {
 					}
 				}
 				n->logger        = logger_;
-				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string(), n->instance);
+				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string());
 				for (auto& pin : rec.pins) {
 					if (pin.output) {
 						continue;
@@ -336,30 +353,79 @@ namespace knurbs::graph {
 			if (!p) {
 				throw error::invalid_argument("executor: null plan");
 			}
-			ref<prepared_plan> fresh = prepare(p);
-			ref<prepared_plan> old   = fresh;
+			// One set_plan at a time, so that the plan swapped in last is also the one whose instances are current. No
+			// plugin code runs under these locks.
+			std::lock_guard                 serial(plan_lock_);
+			ref<prepared_plan>              fresh = prepare(p);
+			ref<prepared_plan>              old;
+			std::vector<ref<node_instance>> dropped; // released after the lock; the plans still hold them
 			{
 				std::lock_guard lock(mutex_);
-				current_.swap(old);
+				old = std::exchange(current_, fresh);
+				for (auto& [id, n] : fresh->nodes) {
+					n->state->make_current(n->instance, dropped);
+				}
+				if (old) {
+					for (auto& [id, n] : old->nodes) {
+						if (!fresh->nodes.contains(id)) {
+							n->state->make_current({}, dropped);
+						}
+					}
+				}
 			}
-			// `old` is the previous plan now. Its instances that `fresh` does not run any more (replaced, or the node
-			// left) get deactivate() before they are released, once their running processes are done; no lock is held.
-			if (!old) {
-				return;
+			dropped.clear();
+			if (old) {
+				retire(std::move(old), *fresh);
 			}
+		}
+
+		void executor_impl::retire(ref<prepared_plan> old, const prepared_plan& fresh)
+		{
+			struct retiree {
+				node_id            id;
+				ref<node_runtime>  state;
+				ref<node_instance> instance;
+			};
+			// Runs on the destruction queue. Ticks that started on `old` may still run its instances: deactivate()
+			// waits for their processes, and the instances go with `old`, which is deleted on the queue too.
+			struct job {
+				ref<log::logger>     logger;
+				ref<prepared_plan>   plan;
+				std::vector<retiree> list;
+
+				void run() noexcept
+				{
+					for (auto& r : list) {
+						if (r.state->claim_retire(r.instance)) {
+							deactivate_retired(logger, r.id, r.instance);
+							r.state->finish_transition(true);
+						}
+					}
+					list.clear();
+					plan = {};
+				}
+			};
+			auto work    = std::make_shared<job>();
+			work->logger = logger_;
 			for (auto& [id, node] : old->nodes) {
-				auto now = fresh->nodes.find(id);
-				if (now != fresh->nodes.end() && now->second->instance.get() == node->instance.get()) {
+				auto now = fresh.nodes.find(id);
+				if (!node->instance || (now != fresh.nodes.end() && now->second->instance.get() == node->instance.get())) {
 					continue;
 				}
-				if (now == fresh->nodes.end()) {
-					node->state->leave_plan();
-				}
-				if (node->state->claim_retire(node->instance)) {
-					deactivate_retired(logger_, id, node->instance);
-					node->state->finish_transition(true);
-				}
+				work->list.push_back({id, node->state, node->instance});
 			}
+			if (work->list.empty()) {
+				return; // `old` is deleted on the destruction queue once its last tick lets go of it
+			}
+			work->plan = std::move(old);
+
+			try {
+				destruction_->post([work] { work->run(); });
+				return;
+			} catch (...) {
+				// The queue is stopped (the core has shut down): run it here instead.
+			}
+			work->run();
 		}
 
 		void executor_impl::tick(node_id root, timestamp t)
@@ -483,7 +549,7 @@ namespace knurbs::graph {
 				}
 				std::exception_ptr failure;
 				try {
-					results[i] = owner->evaluate(nodes[i], t, *local, *act);
+					results[i] = owner->evaluate(*keep, nodes[i], t, *local, *act);
 				} catch (...) {
 					failure = std::current_exception();
 				}
@@ -502,7 +568,7 @@ namespace knurbs::graph {
 		{
 			if (nodes.size() == 1) {
 				std::vector<value_map> one;
-				one.push_back(evaluate(nodes.front(), t, local, act));
+				one.push_back(evaluate(*p, nodes.front(), t, local, act));
 				return one;
 			}
 
@@ -543,27 +609,102 @@ namespace knurbs::graph {
 		{
 			thread::set_current_name("knurbs-graph-" + std::to_string(index));
 			for (;;) {
-				std::shared_ptr<level_job> job;
+				std::shared_ptr<level_job>         job;
+				knurbs::move_only_function<void()> task;
 				{
 					std::unique_lock guard(pool_lock_);
-					pool_wake_.wait(guard, [&] { return stopping_ || !queue_.empty(); });
+					pool_wake_.wait(guard, [&] { return stopping_ || !queue_.empty() || !tasks_.empty(); });
 					if (stopping_) {
 						return;
 					}
-					job = std::move(queue_.front());
-					queue_.pop_front();
+					// Ticks wait for level jobs; other tasks come after them.
+					if (!queue_.empty()) {
+						job = std::move(queue_.front());
+						queue_.pop_front();
+					} else {
+						task = std::move(tasks_.front());
+						tasks_.pop_front();
+					}
 				}
-				// A job may be complete already (the others were quicker): work() then finds nothing to claim and does
-				// not touch the tick's data.
-				job->work();
+				if (job) {
+					// A job may be complete already (the others were quicker): work() then finds nothing to claim and
+					// does not touch the tick's data.
+					job->work();
+				} else {
+					task();
+				}
 			}
 		}
 
-		value_map executor_impl::evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act)
+		void executor_impl::request_recompile()
+		{
+			if (!options_.recompile_needed) {
+				return;
+			}
+			bool skipped = false;
+			try {
+				std::lock_guard guard(pool_lock_);
+				if (stopping_) {
+					skipped = true;
+				} else {
+					++recompile_pending_;
+					if (!recompile_scheduled_) {
+						tasks_.emplace_back([this] { run_recompiles(); });
+						recompile_scheduled_ = true;
+						pool_wake_.notify_one();
+					}
+				}
+			} catch (...) {
+				skipped = true; // out of memory
+			}
+			if (skipped && logger_) {
+				try {
+					logger_->write(log::level::warning, "graph: a node reported a format change, but the executor is stopped: recompile_needed is not called");
+				} catch (...) {
+				}
+			}
+		}
+
+		void executor_impl::run_recompiles()
+		{
+			// One task reports every stale plan, one call each, so that recompile_needed never runs twice at once.
+			for (;;) {
+				std::uint32_t count = 0;
+				{
+					std::lock_guard guard(pool_lock_);
+					count              = std::exchange(recompile_pending_, 0);
+					if (count == 0 || stopping_) {
+						recompile_scheduled_ = false;
+						return;
+					}
+				}
+				for (; count > 0; --count) {
+					try {
+						options_.recompile_needed();
+					} catch (const std::exception& e) {
+						if (logger_) {
+							try {
+								logger_->write(log::level::error, std::string("graph: recompile_needed threw: ") + e.what());
+							} catch (...) {
+							}
+						}
+					} catch (...) {
+						if (logger_) {
+							try {
+								logger_->write(log::level::error, "graph: recompile_needed threw an unknown exception");
+							} catch (...) {
+							}
+						}
+					}
+				}
+			}
+		}
+
+		value_map executor_impl::evaluate(prepared_plan& p, const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act)
 		{
 			value_map inputs;
 			{
-				garbage          trash;
+				garbage          trash(destruction_.get());
 				std::unique_lock lock(mutex_);
 				auto&            cache = n->state->cache;
 				auto             it    = find_entry(cache, t);
@@ -613,16 +754,11 @@ namespace knurbs::graph {
 				};
 				// activate() comes before the first process, and before the first one after a deactivate(); other
 				// threads wait for a transition in flight, and deactivate() waits for the processes.
+				bool format_changed = false;
 				for (;;) {
-					ref<node_instance> old;
-					auto               step = n->state->begin_process(n->instance, old);
+					auto step = n->state->begin_process(n->instance);
 					if (step == node_runtime::step::skip) {
 						break;
-					}
-					if (step == node_runtime::step::deactivate) {
-						deactivate_retired(n->logger, n->id, old);
-						n->state->finish_transition(true);
-						continue;
 					}
 					if (step == node_runtime::step::activate) {
 						bool ok = dispatch(n, [](node_instance& i) { i.activate(); });
@@ -640,7 +776,9 @@ namespace knurbs::graph {
 						n,
 						[&](node_instance& instance) {
 							process_context ctx(t, inputs, slots);
-							return instance.process(ctx);
+							auto            result = instance.process(ctx);
+							format_changed         = ctx.format_change_reported();
+							return result;
 						},
 						true);
 					if (r) {
@@ -648,15 +786,19 @@ namespace knurbs::graph {
 					}
 					break;
 				}
+				// The plan stays in use until the caller has recompiled and set a new one; it asks once.
+				if (format_changed && !p.stale.exchange(true)) {
+					request_recompile();
+				}
 			} catch (...) {
 				// Never leave the entry running: waiters would wait forever.
-				garbage         trash;
+				garbage         trash(destruction_.get());
 				std::lock_guard lock(mutex_);
 				finish(*n, t, {}, trash);
 				throw;
 			}
 			{
-				garbage         trash;
+				garbage         trash(destruction_.get());
 				std::lock_guard lock(mutex_);
 				finish(*n, t, outputs, trash);
 			}
@@ -764,6 +906,10 @@ namespace knurbs::graph {
 				std::lock_guard guard(pool_lock_);
 				stopping_ = true;
 				queue_.clear();
+				// Format changes not reported yet are dropped: nobody runs recompile_needed after stop().
+				tasks_.clear();
+				recompile_pending_   = 0;
+				recompile_scheduled_ = false;
 			}
 			pool_wake_.notify_all();
 			// Ticks that are running finish on their own threads; the jthreads join here.

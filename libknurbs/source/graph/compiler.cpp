@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <queue>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -453,6 +454,7 @@ namespace knurbs::graph {
 				result->disabled.push_back({nodes[i].id, info[i].reason});
 				continue;
 			}
+			result->instances.emplace(nodes[i].id, instances.find(nodes[i].id));
 			if (breaks(i)) {
 				result->breakers.insert(nodes[i].id);
 			}
@@ -592,6 +594,12 @@ namespace knurbs::graph {
 			}
 		}
 
+		// Nodes that left the graph lose their instances in the store (the plans that run them still hold them).
+		std::set<node_id> present;
+		for (auto& rec : nodes) {
+			present.insert(rec.id);
+		}
+		instances.retain_only(present);
 		return result;
 	}
 

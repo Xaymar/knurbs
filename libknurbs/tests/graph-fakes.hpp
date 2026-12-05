@@ -111,12 +111,14 @@ namespace fakes_detail {
 		return knurbs::graph::port_decl{std::move(name), knurbs::graph::type_expr{std::move(type), {}, {}}, true};
 	}
 
-	// Common instance state: counters, the reported format name and the settings every fake reads.
+	// Common instance state: counters, the reported format name and the settings every fake reads. The compiler may
+	// update() an instance while the running plan calls its process(): `add` is atomic, and the other settings are
+	// only written when they change (the graph tests change them only while nothing runs).
 	class fake_instance : public knurbs::graph::node_instance {
 		protected:
 		std::shared_ptr<fake_stats> stats_;
 		std::string                 format_ = "rgba";
-		std::int64_t                add_    = 0;
+		std::atomic<std::int64_t>   add_{0};
 		std::string                 pick_   = "a";
 		bool                        throw_  = false;
 		std::int64_t                fps_    = 60;
@@ -128,13 +130,20 @@ namespace fakes_detail {
 		void update(const knurbs::data& settings) override
 		{
 			++stats_->update;
-			format_     = string_or(settings, "format", "rgba");
-			add_        = int_or(settings, "add", 0);
-			pick_       = string_or(settings, "pick", "a");
-			throw_      = bool_or(settings, "throw", false);
-			fps_        = int_or(settings, "fps", 60);
-			wants_      = string_or(settings, "wants", "");
-			wants_port_ = string_or(settings, "wants-port", "");
+			add_ = int_or(settings, "add", 0);
+			assign(format_, string_or(settings, "format", "rgba"));
+			assign(pick_, string_or(settings, "pick", "a"));
+			assign(throw_, bool_or(settings, "throw", false));
+			assign(fps_, int_or(settings, "fps", 60));
+			assign(wants_, string_or(settings, "wants", ""));
+			assign(wants_port_, string_or(settings, "wants-port", ""));
+		}
+		template<class T, class U>
+		static void assign(T& field, U&& v)
+		{
+			if (field != v) {
+				field = std::forward<U>(v);
+			}
 		}
 		ref<knurbs::graph::format> wanted_format(std::string_view key, const ref<knurbs::graph::format>& offered) override
 		{

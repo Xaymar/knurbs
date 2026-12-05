@@ -1,0 +1,597 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <latch>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "knurbs/core.hpp"
+#include "knurbs/data.hpp"
+#include "knurbs/error.hpp"
+#include "knurbs/graph/compiler.hpp"
+#include "knurbs/graph/executor.hpp"
+#include "knurbs/graph/graph.hpp"
+#include "knurbs/thread.hpp"
+
+#include "graph-fakes.hpp"
+#include "test.hpp"
+
+using knurbs::core;
+using knurbs::data;
+using knurbs::ref;
+using namespace knurbs::graph;
+
+namespace {
+
+	constexpr const char* source_id   = "com.example.fake.source";
+	constexpr const char* add_id      = "com.example.fake.add";
+	constexpr const char* sink_id     = "com.example.fake.sink";
+	constexpr const char* wait_id     = "com.example.fake.wait";
+	constexpr const char* tracked_id  = "com.example.tracked";
+	constexpr const char* reporter_id = "com.example.reporter";
+	constexpr const char* gated_id    = "com.example.gated";
+
+	// What became of the instances of `tracked`.
+	struct lifetime {
+		ref<knurbs::thread::task_queue> queue; // the destruction queue
+		std::atomic<int>                deactivated{0};
+		std::atomic<int>                destroyed{0};
+		std::atomic<int>                destroyed_on_queue{0};
+	};
+
+	// A source (payload 1) whose instances record deactivate() and where they were destroyed.
+	class tracked final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<lifetime> life_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<lifetime> l) : fake_instance(std::move(s)), life_(std::move(l)) {}
+			~instance() override
+			{
+				++life_->destroyed;
+				if (life_->queue->on_queue_thread()) {
+					++life_->destroyed_on_queue;
+				}
+			}
+			format_map output_formats(const format_map&) override
+			{
+				return {{"out", fmt("video-cpu")}};
+			}
+			void deactivate() override
+			{
+				++life_->deactivated;
+			}
+			value_map process(process_context&) override
+			{
+				return {{"out", make_value(1, "video-cpu")}};
+			}
+		};
+
+		public:
+		std::shared_ptr<lifetime> life = std::make_shared<lifetime>();
+
+		tracked() : fake_type(tracked_id, fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, life);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
+	// A source whose payload is its tick number (from 1) and that reports a format change from the time `from` on.
+	class reporter final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			timestamp from_;
+			int       runs_ = 0;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, timestamp from) : fake_instance(std::move(s)), from_(from) {}
+			format_map output_formats(const format_map&) override
+			{
+				return {{"out", fmt("video-cpu")}};
+			}
+			value_map process(process_context& ctx) override
+			{
+				if (ctx.time() >= from_) {
+					ctx.report_format_change();
+				}
+				return {{"out", make_value(++runs_, "video-cpu")}};
+			}
+		};
+
+		public:
+		timestamp from;
+
+		explicit reporter(timestamp f) : fake_type(reporter_id, fakes_detail::pipeline_id), from(f) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, from);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
+	// A source whose process() waits for `gate`.
+	class gated final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<std::latch> gate_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::latch> g) : fake_instance(std::move(s)), gate_(std::move(g)) {}
+			format_map output_formats(const format_map&) override
+			{
+				return {{"out", fmt("video-cpu")}};
+			}
+			value_map process(process_context&) override
+			{
+				++stats_->process;
+				gate_->wait();
+				return {{"out", make_value(1, "video-cpu")}};
+			}
+		};
+
+		public:
+		std::shared_ptr<std::latch> gate;
+
+		explicit gated(std::shared_ptr<std::latch> g) : fake_type(gated_id, fakes_detail::pipeline_id), gate(std::move(g)) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, gate);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
+	timestamp at(std::int64_t k)
+	{
+		return tick_time(rate{60, 1}, k);
+	}
+
+	struct fixture {
+		ref<core>           c = core::create(core::options{"config", "cache"});
+		ref<graph>          g;
+		ref<instance_store> store = instance_store::create();
+		ref<executor>       exec;
+
+		explicit fixture(executor::options opts = {})
+		{
+			register_fakes(*c);
+			auto t         = knurbs::make<tracked>();
+			t->life->queue = c->destruction_queue();
+			c->registry().add(t);
+			c->registry().add(knurbs::make<reporter>(at(3)));
+			g    = graph::create(c, fakes_detail::pipeline_id);
+			exec = executor::create(c, store, std::move(opts));
+		}
+
+		node_id node(const char* type, ref<data> settings = data::create())
+		{
+			return g->add_node(type, std::move(settings));
+		}
+
+		static ref<data> with_int(const char* key, std::int64_t v)
+		{
+			auto s = data::create();
+			s->set_int(key, v);
+			return s;
+		}
+
+		node_id sink()
+		{
+			return node(sink_id, with_int("fps", 60));
+		}
+
+		ref<plan> compile_now()
+		{
+			auto p = compile(*g->snapshot(), c->registry(), *store);
+			assert_true(p->disabled().empty());
+			exec->set_plan(p);
+			return p;
+		}
+
+		template<typename T>
+		T& type(const char* id)
+		{
+			return *dynamic_cast<T*>(c->registry().find(id).get());
+		}
+
+		std::vector<std::pair<timestamp, int>> recorded()
+		{
+			auto&           r = *type<fake_sink>(sink_id).record;
+			std::lock_guard guard(r.lock);
+			return r.entries;
+		}
+
+		// Runs what is on the destruction queue, and what that posted, until `done` or 5 s passed.
+		template<class F>
+		bool settle(F done)
+		{
+			auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!done()) {
+				if (std::chrono::steady_clock::now() > until) {
+					return false;
+				}
+				c->destruction_queue()->flush();
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			return true;
+		}
+	};
+
+	template<class F>
+	bool wait_for(F done, std::chrono::milliseconds limit = std::chrono::milliseconds(5000))
+	{
+		auto until = std::chrono::steady_clock::now() + limit;
+		while (!done()) {
+			if (std::chrono::steady_clock::now() > until) {
+				return false;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return true;
+	}
+
+} // namespace
+
+// A tick that started finishes on the plan it started with; the next tick uses the new plan.
+static void test_swap_at_tick_boundary(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    add = f.node(add_id, fixture::with_int("add", 10));
+	auto    w   = f.node(wait_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {w, "in"});
+	f.g->connect({w, "out"}, {snk, "in"});
+	f.compile_now();
+
+	std::thread blocked([&] { f.exec->tick(snk, at(0)); });
+	assert_true(wait_for([&] { return f.type<fake_wait>(wait_id).stats->process.load() == 1; }));
+
+	std::atomic<bool> swapped{false};
+	std::thread       editor([&] {
+		f.g->set_settings(add, fixture::with_int("add", 20));
+		f.compile_now();
+		swapped = true;
+	});
+	// set_plan does not wait for the blocked tick.
+	assert_true(wait_for([&] { return swapped.load(); }));
+	editor.join();
+	f.type<fake_wait>(wait_id).gate->count_down();
+	blocked.join();
+
+	f.exec->tick(snk, at(1));
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 2);
+	assert_int_equal(rec[0].first, at(0));
+	assert_int_equal(rec[0].second, 1 + 10);
+	assert_int_equal(rec[1].first, at(1));
+	assert_int_equal(rec[1].second, 2 + 20);
+}
+
+// A node that stays in the plan keeps its instance and state across swaps.
+static void test_state_carried_over(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    add = f.node(add_id, fixture::with_int("add", 0));
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {snk, "in"});
+	f.compile_now();
+	for (int k = 0; k < 50; ++k) {
+		f.exec->tick(snk, at(k));
+		f.g->set_settings(add, fixture::with_int("add", 0)); // same settings, a new revision
+		auto s = data::create();
+		s->set_int("swap", k);
+		f.g->set_settings(src, s);
+		f.compile_now();
+	}
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 50);
+	for (int k = 0; k < 50; ++k) {
+		assert_int_equal(rec[static_cast<std::size_t>(k)].second, k + 1);
+	}
+}
+
+// set_plan does not wait for a process of a node that left the plan: the destruction queue does, then deactivates it.
+static void test_set_plan_does_not_block(void**)
+{
+	fixture f;
+	auto    src  = f.node(source_id);
+	auto    w    = f.node(wait_id);
+	auto    snk  = f.sink();
+	f.g->connect({src, "out"}, {w, "in"});
+	f.g->connect({w, "out"}, {snk, "in"});
+	auto snk2 = f.sink();
+	auto src2 = f.node(source_id);
+	f.g->connect({src2, "out"}, {snk2, "in"});
+	f.compile_now();
+
+	auto&       wait_type = f.type<fake_wait>(wait_id);
+	std::thread blocked([&] { f.exec->tick(snk, at(0)); });
+	assert_true(wait_for([&] { return wait_type.stats->process.load() == 1; }));
+
+	std::atomic<bool> swapped{false};
+	std::thread       editor([&] {
+		f.g->remove_node(snk);
+		f.g->remove_node(w);
+		f.compile_now();
+		swapped = true;
+	});
+	bool returned = wait_for([&] { return swapped.load(); }, std::chrono::milliseconds(2000));
+	wait_type.gate->count_down();
+	editor.join();
+	blocked.join();
+	assert_true(returned);
+
+	f.exec->tick(snk2, at(1));
+	assert_true(f.settle([&] { return wait_type.stats->deactivate.load() == 1; }));
+}
+
+// The instance of a node that left the plan is deactivated and destroyed on the destruction queue.
+static void test_removed_node_released_off_tick(void**)
+{
+	fixture f;
+	auto    src  = f.node(source_id);
+	auto    snk  = f.sink();
+	auto    gone = f.node(tracked_id);
+	auto    snk2 = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.g->connect({gone, "out"}, {snk2, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	f.exec->tick(snk2, at(0));
+
+	f.g->remove_node(snk2);
+	f.g->remove_node(gone);
+	f.compile_now();
+	f.exec->tick(snk, at(1));
+
+	auto& life = *f.type<tracked>(tracked_id).life;
+	assert_true(f.settle([&] { return life.destroyed.load() == 1; }));
+	assert_int_equal(life.deactivated.load(), 1);
+	assert_int_equal(life.destroyed_on_queue.load(), 1);
+}
+
+// Retiring an instance that was never activated does not wait for the processes of the instance that replaced it.
+static void test_retire_does_not_wait_for_new_instance(void**)
+{
+	fixture f;
+	auto    gate = std::make_shared<std::latch>(1);
+	auto    old  = knurbs::make<gated>(gate);
+	f.c->registry().add(old, "m1");
+	auto src = f.node(gated_id);
+	auto snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now(); // never ticked: its instance is not activated
+
+	f.c->registry().remove_module("m1");
+	auto replacement = knurbs::make<gated>(gate);
+	f.c->registry().add(replacement, "m2");
+	// Hold the destruction queue, so that the retiring runs while the new instance is busy.
+	auto hold = std::make_shared<std::latch>(1);
+	f.c->destruction_queue()->post([hold] { hold->wait(); });
+	f.compile_now();
+
+	std::thread ticking([&] { f.exec->tick(snk, at(0)); });
+	assert_true(wait_for([&] { return replacement->stats->process.load() == 1; }));
+	hold->count_down();
+	std::atomic<bool> flushed{false};
+	std::thread       flushing([&] {
+		f.c->destruction_queue()->flush();
+		flushed = true;
+	});
+	bool done = wait_for([&] { return flushed.load(); }, std::chrono::milliseconds(2000));
+	gate->count_down();
+	ticking.join();
+	flushing.join();
+	assert_true(done);
+	assert_int_equal(old->stats->deactivate.load(), 0);
+}
+
+// One thread ticks while another edits and swaps: every value is the source's count plus one of the settings.
+static void test_swap_stress(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    add = f.node(add_id, fixture::with_int("add", 1));
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {snk, "in"});
+	f.compile_now();
+
+	constexpr int ticks = 5000;
+	constexpr int swaps = 500;
+	std::thread   ticker([&] {
+		for (int k = 0; k < ticks; ++k) {
+			f.exec->tick(snk, at(k));
+		}
+	});
+	std::thread editor([&] {
+		for (int i = 0; i < swaps; ++i) {
+			f.g->set_settings(add, fixture::with_int("add", 1 + i % 7));
+			f.compile_now();
+		}
+	});
+	ticker.join();
+	editor.join();
+
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), ticks);
+	int bad = 0;
+	for (int k = 0; k < ticks; ++k) {
+		int added = rec[static_cast<std::size_t>(k)].second - (k + 1);
+		if (added < 1 || added > 7) {
+			++bad;
+		}
+	}
+	assert_int_equal(bad, 0);
+}
+
+// A format change asks for a recompile once, on a worker thread, and the plan keeps running meanwhile.
+static void test_format_change_requests_recompile(void**)
+{
+	std::atomic<int>         calls{0};
+	std::atomic<bool>        on_caller{false};
+	const std::thread::id    caller = std::this_thread::get_id();
+	executor::options        opts;
+	opts.recompile_needed = [&] {
+		++calls;
+		if (std::this_thread::get_id() == caller) {
+			on_caller = true;
+		}
+	};
+	fixture f(std::move(opts));
+	auto    src = f.node(reporter_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now();
+	for (int k = 0; k <= 10; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	assert_true(wait_for([&] { return calls.load() >= 1; }));
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	assert_int_equal(calls.load(), 1);
+	assert_false(on_caller.load());
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 11);
+	for (int k = 0; k <= 10; ++k) {
+		assert_int_equal(rec[static_cast<std::size_t>(k)].second, k + 1);
+	}
+
+	// A new plan that still reports asks again, once.
+	f.compile_now();
+	f.exec->tick(snk, at(11));
+	f.exec->tick(snk, at(12));
+	assert_true(wait_for([&] { return calls.load() >= 2; }));
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	assert_int_equal(calls.load(), 2);
+}
+
+// A throw from recompile_needed is caught (and logged); the executor keeps working.
+static void test_recompile_needed_throw_caught(void**)
+{
+	std::atomic<int>  calls{0};
+	executor::options opts;
+	opts.recompile_needed = [&] {
+		++calls;
+		throw std::runtime_error("frontend failed");
+	};
+	fixture f(std::move(opts));
+	auto    src = f.node(reporter_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now();
+	for (int k = 0; k <= 4; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	assert_true(wait_for([&] { return calls.load() >= 1; }));
+	f.compile_now();
+	f.exec->tick(snk, at(5));
+	assert_true(wait_for([&] { return calls.load() >= 2; }));
+	assert_int_equal(f.recorded().size(), 6);
+}
+
+// After stop() there are no workers: a format change is not reported (and nothing hangs).
+static void test_format_change_after_stop(void**)
+{
+	std::atomic<int>  calls{0};
+	executor::options opts;
+	opts.recompile_needed = [&] { ++calls; };
+	fixture f(std::move(opts));
+	auto    src = f.node(reporter_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->stop();
+	for (int k = 0; k <= 4; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	assert_int_equal(calls.load(), 0);
+	assert_int_equal(f.recorded().size(), 5);
+}
+
+// Two threads set plans at once while a third ticks: the plan and the nodes' instances stay consistent.
+static void test_concurrent_set_plan(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    add = f.node(add_id, fixture::with_int("add", 1));
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {snk, "in"});
+	auto p1 = compile(*f.g->snapshot(), f.c->registry(), *f.store);
+	f.g->set_settings(add, fixture::with_int("add", 2));
+	auto p2 = compile(*f.g->snapshot(), f.c->registry(), *f.store);
+	f.exec->set_plan(p1);
+
+	std::atomic<bool> done{false};
+	std::thread       ticker([&] {
+		for (int k = 0; !done; ++k) {
+			f.exec->tick(snk, at(k));
+		}
+	});
+	std::thread a([&] {
+		for (int i = 0; i < 300; ++i) {
+			f.exec->set_plan(p1);
+		}
+	});
+	std::thread b([&] {
+		for (int i = 0; i < 300; ++i) {
+			f.exec->set_plan(p2);
+		}
+	});
+	a.join();
+	b.join();
+	done = true;
+	ticker.join();
+
+	auto rec = f.recorded();
+	assert_true(!rec.empty());
+	int bad = 0;
+	for (std::size_t k = 0; k < rec.size(); ++k) {
+		if (rec[k].second != static_cast<int>(k) + 1 + 2) {
+			++bad;
+		}
+	}
+	assert_int_equal(bad, 0);
+}
+
+int main()
+{
+	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_swap_at_tick_boundary),
+		cmocka_unit_test(test_state_carried_over),
+		cmocka_unit_test(test_removed_node_released_off_tick),
+		cmocka_unit_test(test_set_plan_does_not_block),
+		cmocka_unit_test(test_retire_does_not_wait_for_new_instance),
+		cmocka_unit_test(test_swap_stress),
+		cmocka_unit_test(test_format_change_requests_recompile),
+		cmocka_unit_test(test_recompile_needed_throw_caught),
+		cmocka_unit_test(test_format_change_after_stop),
+		cmocka_unit_test(test_concurrent_set_plan),
+	};
+	return cmocka_run_group_tests(tests, nullptr, nullptr);
+}

@@ -14,11 +14,13 @@
 #include <vector>
 
 #include "knurbs/core.hpp"
+#include "knurbs/function.hpp"
 #include "knurbs/graph/executor.hpp"
 #include "knurbs/graph/graph.hpp"
 #include "knurbs/graph/node.hpp"
 #include "knurbs/log.hpp"
 #include "knurbs/ref.hpp"
+#include "knurbs/thread.hpp"
 
 namespace knurbs::graph::detail {
 
@@ -81,16 +83,15 @@ namespace knurbs::graph::detail {
 		};
 		// What a thread that wants to process gets told to do.
 		enum class step : std::uint8_t {
-			skip,       // do not process (disabled, no instance, or an instance of a plan that was replaced)
-			run,        // process now; call end_process() afterwards
-			activate,   // call activate() on the instance, then finish_transition(ok)
-			deactivate, // call deactivate() on `old`, then finish_transition(true), then ask again
+			skip,     // do not process (disabled, no instance, or an instance of a plan that was replaced)
+			run,      // process now; call end_process() afterwards
+			activate, // call activate() on the instance, then finish_transition(ok)
 		};
 		life_state                      life = life_state::inactive;
 		ref<node_instance>              life_instance; // the instance `life` is about
 		std::uint32_t                   in_flight = 0; // process calls running
 		std::uint32_t                   users     = 0; // ticks that have this node in their activity
-		ref<node_instance>              current;       // the instance of the newest plan; empty once the node left it
+		ref<node_instance>              current;       // the instance of the current plan; empty once the node left it
 		std::condition_variable         life_changed;
 		// The latest tick time at which some root used the node.
 		timestamp last_active = 0;
@@ -102,23 +103,25 @@ namespace knurbs::graph::detail {
 		bool fail(const char* what, std::uint64_t gen) noexcept;
 		bool is_failed() const noexcept;
 		// Called when a plan is prepared: returns the generation of `json`, a new one when the settings changed, which
-		// re-enables a failed node (and so makes it activate() again). `instance` becomes the node's current instance.
-		std::uint64_t settle(std::string json, const ref<node_instance>& instance);
-		// The node left the plan: no instance is current any more.
-		void leave_plan();
+		// re-enables a failed node (and so makes it activate() again).
+		std::uint64_t settle(std::string json);
+		// Called when a plan becomes the current one: `instance` (empty: the node left the plan) becomes the current
+		// instance. The previous one is moved to `dropped`, to be released without locks held.
+		void make_current(const ref<node_instance>& instance, std::vector<ref<node_instance>>& dropped);
 		// A tick takes the node into its activity at `t`, and leaves it again.
 		void enter(timestamp t) noexcept;
 		void leave() noexcept;
 		// Decides what a thread that wants to run `instance` does next; waits while another thread is in transition,
-		// or (to replace another activated instance) while its processes run.
-		step begin_process(const ref<node_instance>& instance, ref<node_instance>& old);
+		// or while an instance that `instance` replaced is still activated (the destruction queue deactivates it).
+		step begin_process(const ref<node_instance>& instance);
 		void end_process() noexcept;
 		// Ends the activate (`ok`: it returned) or deactivate transition begun by begin_process or a claim.
 		void finish_transition(bool ok) noexcept;
-		// Claims deactivate() when the node is activated for `instance`, nobody is running or using it, and it was last
-		// used before `limit`.
+		// Claims deactivate() when the node is activated for `instance`, which is still its current instance, nobody is
+		// running or using it, and it was last used before `limit`.
 		bool claim_idle(const ref<node_instance>& instance, timestamp limit);
-		// Waits until `instance` can be deactivated and claims it; false when it is not (or no longer) activated.
+		// Claims deactivate() of a retired `instance`: false at once when another instance (or none) is activated,
+		// otherwise it waits for a transition or the processes of `instance` in flight, then claims it.
 		bool claim_retire(const ref<node_instance>& instance);
 	};
 
@@ -171,15 +174,20 @@ namespace knurbs::graph::detail {
 	// The nodes a tick runs, by ID.
 	using activity_map = std::map<node_id, node_activity>;
 
-	// A plan with everything a tick needs resolved up front.
-	class prepared_plan final : public object {
+	// A plan with everything a tick needs resolved up front. Deleted on the core's destruction queue, whichever thread
+	// releases it last: it holds the instances of the nodes it ran.
+	class prepared_plan final : public thread::deferred_object {
 		public:
+		explicit prepared_plan(ref<thread::task_queue> queue) noexcept : deferred_object(std::move(queue)) {}
+
 		ref<plan>                         source;
 		std::map<node_id, ref<exec_node>> nodes;
 		std::map<node_id, root_run>       roots;
 		// The slowest root's period plus the 1 ns that rounding of tick times can add: a node that no root used for
 		// longer is deactivated.
 		timestamp idle_limit = 1;
+		// Set by the first node that reports a format change while running this plan.
+		std::atomic<bool> stale{false};
 	};
 
 	class executor_impl;
@@ -207,8 +215,9 @@ namespace knurbs::graph::detail {
 	class executor_impl final : public executor {
 		friend struct level_job;
 
-		weak<core>          core_;
-		ref<log::logger>    logger_;
+		weak<core>              core_;
+		ref<thread::task_queue> destruction_; // the core's destruction queue
+		ref<log::logger>        logger_;
 		ref<instance_store> store_;
 		options             options_;
 		std::size_t         history_;
@@ -217,10 +226,16 @@ namespace knurbs::graph::detail {
 		ref<prepared_plan>                   current_;
 		std::map<node_id, ref<node_runtime>> states_;
 
-		// The worker pool. pool_lock_ guards queue_ and stopping_ only.
+		// Serialises set_plan: the last swap wins for the plan and for every node's current instance.
+		std::mutex plan_lock_;
+
+		// The worker pool. pool_lock_ guards queue_, tasks_, stopping_ and the recompile counters only.
 		std::mutex                           pool_lock_;
 		std::condition_variable              pool_wake_;
 		std::deque<std::shared_ptr<level_job>> queue_;
+		std::deque<knurbs::move_only_function<void()>> tasks_; // other work for the workers (recompile requests)
+		std::uint32_t                        recompile_pending_   = 0; // stale plans not yet reported
+		bool                                 recompile_scheduled_ = false; // a task in tasks_ (or running) reports them
 		bool                                 stopping_ = false;
 		std::mutex                           stop_lock_; // serialises joining
 		std::uint32_t                        worker_count_ = 0;
@@ -238,15 +253,29 @@ namespace knurbs::graph::detail {
 		using tick_values = std::map<node_id, value_map>;
 
 		// What is dropped under mutex_: released once the lock is gone, since destructors of instances and payloads are
-		// plugin code. Declare it before the lock.
+		// plugin code. Declare it before the lock. Instances go to the destruction queue (when there is one): a tick
+		// never releases one.
 		struct garbage {
+			thread::task_queue*             queue = nullptr;
 			std::vector<value_map>          maps;
 			std::vector<value>              values;
 			std::vector<ref<node_instance>> instances;
+
+			explicit garbage(thread::task_queue* q) noexcept : queue(q) {}
+			garbage(const garbage&)            = delete;
+			garbage& operator=(const garbage&) = delete;
+			~garbage();
 		};
 
 		ref<prepared_plan> prepare(const ref<plan>& p);
-		value_map          evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act);
+		// Hands the instances of `old` that `fresh` does not run to the destruction queue, which deactivates them once
+		// their processes are done and then releases them (with `old`).
+		void retire(ref<prepared_plan> old, const prepared_plan& fresh);
+		// A plan became stale: recompile_needed is called once for it on a worker, without executor locks.
+		void request_recompile();
+		// On a worker: calls recompile_needed for every stale plan reported so far.
+		void run_recompiles();
+		value_map          evaluate(prepared_plan& p, const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act);
 		// Walks the inputs back from the root (and from every keep-active node of the schedule) and asks each node on
 		// the way which inputs it needs this tick; no executor lock is held.
 		activity_map plan_activity(const prepared_plan& p, const root_run& run, node_id root, timestamp t);

@@ -1,6 +1,7 @@
 #include "instance-store.hpp"
 
 #include <utility>
+#include <vector>
 
 namespace knurbs::graph {
 
@@ -49,6 +50,20 @@ namespace knurbs::graph {
 				slot                 = entry{std::string(type_id), type, std::move(json), created};
 			}
 			return created;
+		}
+
+		void instance_store_impl::retain_only(const std::set<node_id>& keep)
+		{
+			std::vector<entry> dropped; // destroyed after the lock is released
+			std::lock_guard    lock(mutex_);
+			for (auto it = entries_.begin(); it != entries_.end();) {
+				if (keep.contains(it->first)) {
+					++it;
+				} else {
+					dropped.push_back(std::move(it->second));
+					it = entries_.erase(it);
+				}
+			}
 		}
 
 	} // namespace detail

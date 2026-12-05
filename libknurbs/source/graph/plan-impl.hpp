@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "knurbs/graph/node.hpp"
 #include "knurbs/graph/plan.hpp"
 
 namespace knurbs::graph::detail {
@@ -30,6 +31,9 @@ namespace knurbs::graph::detail {
 		std::vector<root_info>       root_list;
 		std::map<node_id, root_schedule> schedules;
 		std::set<node_id>                breakers; // the enabled nodes with the breaks_cycles flag
+		// The instances of the enabled nodes, as the compile took them from the store: the plan runs these, whatever the
+		// store holds later.
+		std::map<node_id, ref<node_instance>> instances;
 	};
 
 } // namespace knurbs::graph::detail

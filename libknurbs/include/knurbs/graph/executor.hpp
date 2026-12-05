@@ -42,13 +42,28 @@ namespace knurbs::graph {
 	// Activity: at the start of a tick the executor walks back from the root and asks each node on the way for its
 	// active_inputs(); only nodes that are reached run, and an input a node did not ask for is absent from its inputs.
 	// A node whose settings have `keep-active` = true also runs on every tick of the roots it is upstream of, with its
-	// own producers, but is not passed to inputs that are not active. A node gets activate() before its first process
-	// (and the first one after a deactivate()); it gets deactivate() once no root has used it for longer than the
-	// slowest root's period, checked at tick boundaries on whichever thread ticks.
+	// own producers, but is not passed to inputs that are not active.
 	//
-	// Plugin code is never called with an executor lock held, and every call into a node is guarded: a node that
-	// throws is disabled (logged once at level::error as "graph: node <id> (<type id>) disabled: <what>", listed by
-	// disabled()), and its outputs give the fallback value.
+	// Lifecycle: calls into one instance are ordered activate, process*, deactivate, activate, ... An instance gets
+	// activate() before its first process (and the first one after a deactivate()). It gets deactivate() when no root
+	// has used it for longer than the slowest root's period (checked at tick boundaries, on whichever thread ticks), or
+	// when a plan swap retired it (see set_plan); a deactivate() waits for the instance's processes in flight. An
+	// instance that replaced a retired one that is still activated waits with its activate() until that one was
+	// deactivated.
+	//
+	// Plan swaps: set_plan() takes effect at tick boundaries. A tick that has started finishes on the plan it started
+	// with; the next tick of any root uses the newest plan. Nodes that stay in the plan keep their instances, and with
+	// them their state.
+	//
+	// Format changes: a node that calls process_context::report_format_change() marks the plan it runs in stale. For
+	// each stale plan, options::recompile_needed is called once, on a worker thread, with no executor lock held. The
+	// caller recompiles and calls set_plan(); until then the plan keeps running.
+	//
+	// Plugin code is never called with an executor lock held, and every call into a node is guarded: a node whose
+	// process, activate or active_inputs throws is disabled (logged once at level::error as
+	// "graph: node <id> (<type id>) disabled: <what>", listed by disabled()), and its outputs give the fallback value.
+	// So is one whose deactivate() throws when the node idled; a throw from deactivate() of a retired instance is only
+	// logged at level::warning, since the node now belongs to the instance that replaced it.
 	class KNURBS_API executor : public object {
 		// Only created by create().
 		executor() noexcept = default;
@@ -63,14 +78,24 @@ namespace knurbs::graph {
 			// roots: a root that is more than `history` timestamps behind the others finds its nodes evicted and runs
 			// them again, so roots that share nodes must be ticked in step.
 			std::uint32_t history = 4;
-			// Called when a node reports a format change (not used yet).
+			// Called once per plan in which a node reported a format change, on a worker thread, never twice at once and
+			// with no executor lock held; may be empty. A throw is caught and logged at level::error. Not called after
+			// stop() (requests still pending then are dropped, and later ones are logged at level::warning and dropped),
+			// since there are no workers to run it on.
 			knurbs::move_only_function<void()> recompile_needed;
 		};
 
 		// Throws error::invalid_argument for a null core or store.
 		static ref<executor> create(ref<core> c, ref<instance_store> store, options opts);
 
-		// The plan to run; takes effect at the start of the next tick. Instances are taken from the store now.
+		// The plan to run; takes effect at the start of the next tick of each root. The plan's instances (those its
+		// compile took from the store) are run. Calls are serialised: the plan of the last call is the current one.
+		//
+		// Does not block on running processes. The instances of the previous plan that `p` does not run (their node
+		// left, or got a new instance) are retired on the core's destruction queue: a task there waits for their
+		// processes in flight, calls deactivate() on those that are activated, and releases them. Plans are deleted on
+		// the destruction queue too, so an instance is never released on a ticking thread. Once the core has shut down
+		// (its queue is stopped) the retiring runs on the calling thread instead.
 		void set_plan(ref<plan> p);
 
 		// Runs root's schedule for time `t`, including its deferred section, and returns when it has run. Throws
