@@ -692,6 +692,33 @@ static void test_file_round_trip(void**)
 	KNURBS_ASSERT_THROWS(f.g->add_node("com.xaymar.knurbs.graph.repeat", bad.settings()), knurbs::error::invalid_argument);
 }
 
+// A get inside a repeat group whose iteration runs past the list warns on the repeat node.
+static void test_get_warning_in_repeat_group(void**)
+{
+	using namespace repeat_helpers;
+	fixture f;
+	auto    s = data::create();
+	s->set_string("mode", "iteration");
+	inner_node pick{uuid::generate(), get_id, s, {{uuid::generate(), "list", false}, {uuid::generate(), "out", true}}};
+	repeat_def group;
+	group.count   = 3;
+	group.graph   = graph_data({pick});
+	group.inputs  = {{"list", pick.in("list").id, "list.int"}};
+	group.outputs = {{"v", pick.out().id, "int"}};
+
+	auto list = f.g->add_node(make_list, data::create());
+	f.g->connect({f.with(counter_id, "add", 1), "out"}, {list, "items.0"});
+	f.g->connect({f.with(counter_id, "add", 2), "out"}, {list, "items.1"});
+	auto rep = f.g->add_node("com.xaymar.knurbs.graph.repeat", group.settings());
+	auto rec = f.g->add_node(int_rec_id, data::create());
+	f.g->connect({list, "out"}, {rep, "list"});
+	f.g->connect({rep, "v"}, {rec, "in"});
+	auto p = f.compile_now();
+	assert_int_equal(p->warnings().size(), 1);
+	assert_true(p->warnings()[0].node == rep);
+	assert_non_null(std::strstr(p->warnings()[0].message.c_str(), "get: index 2 is out of range (the list has 2 items)"));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -713,6 +740,7 @@ int main()
 		cmocka_unit_test(test_get_out_of_range),
 		cmocka_unit_test(test_core_lists_not_bridged),
 		cmocka_unit_test(test_file_round_trip),
+		cmocka_unit_test(test_get_warning_in_repeat_group),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
