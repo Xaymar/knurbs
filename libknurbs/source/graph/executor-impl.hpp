@@ -272,7 +272,7 @@ namespace knurbs::graph::detail {
 		value_map          evaluate(prepared_plan& p, const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act);
 		// Takes `n`'s instance through the steps a call from `p` needs first (update() to the settings of `p`, and for a
 		// process activate()), outside any executor lock. True when the caller may call process() (`process`) or
-		// active_inputs(), and has to call holder->end() afterwards; false when the node is skipped.
+		// active_inputs(), and has to call holder->end(process) afterwards; false when the node is skipped.
 		static bool enter_instance(const prepared_plan& p, const ref<exec_node>& n, bool process);
 		// Walks the inputs back from the root (and from every keep-active node of the schedule) and asks each node on
 		// the way which inputs it needs this tick; no executor lock is held.

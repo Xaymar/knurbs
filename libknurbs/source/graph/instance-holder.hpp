@@ -16,7 +16,9 @@ namespace knurbs::graph::detail {
 
 	// One node instance, as the store, the plans and the executor share it, with the lifecycle of that instance. Calls
 	// into the instance are ordered: activate, (process)*, deactivate, activate, ...; an activate, update or deactivate
-	// in flight excludes every other call, and waits for the calls in flight (process, active_inputs). Each instance has
+	// in flight excludes every other call, and waits for the calls in flight (process, active_inputs). process() calls are
+	// serialized too: one at a time, in the order the threads get to the instance (not necessarily timestamp order, when
+	// ticks of different roots run at once); active_inputs() may run while process() does. Each instance has
 	// a lifecycle of its own: one that replaced another instance of its node activates and runs without waiting for the
 	// old one to be deactivated, so the two may overlap briefly.
 	//
@@ -47,8 +49,10 @@ namespace knurbs::graph::detail {
 		// For a call from the plan with the sequence number `seq`, whose settings for the node are `json`: process() when
 		// `process` (which needs the instance activated), else active_inputs() (which does not). Waits while a transition
 		// is in flight, and an update while calls are in flight, then decides.
+		// A process() waits for the one in flight to end.
 		step begin(std::uint64_t seq, const std::string& json, bool process);
-		void end() noexcept;
+		// Ends the call begun by begin() with step::run; `process` as given to begin().
+		void end(bool process) noexcept;
 		// Ends the activate (`ok`: it returned) or deactivate transition begun by begin() or claim_idle().
 		void finish_transition(bool ok) noexcept;
 		// Ends the update begun by begin(), whether update() returned or threw (the node is disabled then).
@@ -85,6 +89,7 @@ namespace knurbs::graph::detail {
 		life_state              resume_          = life_state::inactive; // what an update returns to
 		std::uint32_t           in_flight_       = 0;
 		std::uint32_t           updates_waiting_ = 0; // for the calls in flight to end; no call starts meanwhile
+		bool                    processing_      = false; // a process() is in flight
 		bool                    retired_         = false;
 		bool                    failed_          = false; // the node threw (see mark_failed)
 		bool                    retire_pending_  = false; // a retire task is queued

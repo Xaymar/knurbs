@@ -148,6 +148,76 @@ namespace {
 		}
 	};
 
+
+	constexpr const char* exclusive_id = "com.example.exclusive";
+
+	// What exclusive instances share: how many process() or update() calls are in one instance right now, and how often
+	// a call found another one in there.
+	struct exclusive_state {
+		std::atomic<int> overlaps{0};
+		std::atomic<int> calls{0};
+	};
+
+	// Passes `in` on to `out`; checks that its process() and update() calls never overlap. The instance's own state
+	// is in plain members, so that a thread sanitizer sees an overlap too.
+	class exclusive final : public fakes_detail::fake_type {
+		class instance final : public node_instance {
+			std::shared_ptr<exclusive_state> shared_;
+			std::atomic<int>                 busy_{0};
+			std::int64_t                     setting_ = 0;
+			std::int64_t                     runs_    = 0;
+
+			void enter()
+			{
+				if (busy_.fetch_add(1) != 0) {
+					++shared_->overlaps;
+				}
+				++shared_->calls;
+			}
+			void leave()
+			{
+				std::this_thread::sleep_for(std::chrono::microseconds(200));
+				busy_.fetch_sub(1);
+			}
+
+			public:
+			explicit instance(std::shared_ptr<exclusive_state> s) : shared_(std::move(s)) {}
+			void update(const data& settings) override
+			{
+				enter();
+				setting_ = fakes_detail::int_or(settings, "v", 0);
+				leave();
+			}
+			format_map output_formats(const format_map& inputs, const data&) override
+			{
+				auto it = inputs.find("in");
+				return it == inputs.end() ? format_map{} : format_map{{"out", it->second}};
+			}
+			value_map process(process_context& ctx) override
+			{
+				enter();
+				++runs_;
+				auto it  = ctx.inputs().find("in");
+				auto out = it == ctx.inputs().end() ? value_map{} : value_map{{"out", it->second}};
+				leave();
+				return out;
+			}
+		};
+
+		public:
+		std::shared_ptr<exclusive_state> shared = std::make_shared<exclusive_state>();
+
+		exclusive() : fake_type(exclusive_id, fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data&) const override
+		{
+			return knurbs::make<instance>(shared);
+		}
+	};
+
 	struct fixture {
 		ref<core>           c = core::create(core::options{"config", "cache"});
 		ref<graph>          g;
@@ -555,6 +625,50 @@ static void test_stop_on_worker_during_stop(void**)
 	}
 }
 
+// Calls into one instance never overlap: two threads tick roots of uneven rates (60 and 50 per second) that share a
+// node, so it runs for different timestamps on both, while plans with other settings make it update().
+static void test_process_calls_serialized(void**)
+{
+	fixture f(3);
+	auto    type = knurbs::make<exclusive>();
+	f.c->registry().add(type);
+	auto src = f.node(source_id);
+	auto ex  = f.node(exclusive_id);
+	auto s60 = f.sink(60);
+	auto s50 = f.sink(50);
+	f.g->connect({src, "out"}, {ex, "in"});
+	f.g->connect({ex, "out"}, {s60, "in"});
+	f.g->connect({ex, "out"}, {s50, "in"});
+	f.compile_now();
+
+	std::atomic<bool> done{false};
+	std::thread       a([&] {
+		for (std::int64_t k = 0; k < 120; ++k) {
+			f.exec->tick(s60, at(60, k));
+		}
+	});
+	std::thread b([&] {
+		for (std::int64_t k = 0; k < 100; ++k) {
+			f.exec->tick(s50, at(50, k));
+		}
+	});
+	std::thread edits([&] {
+		for (std::int64_t v = 1; !done.load(); ++v) {
+			auto s = data::create();
+			s->set_int("v", v);
+			f.g->set_settings(ex, s);
+			f.compile_now();
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+	});
+	a.join();
+	b.join();
+	done.store(true);
+	edits.join();
+	assert_true(type->shared->calls.load() > 0);
+	assert_int_equal(type->shared->overlaps.load(), 0);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -566,6 +680,7 @@ int main()
 		cmocka_unit_test(test_worker_spawn_failure_throws),
 		cmocka_unit_test(test_stop_releases_queued_jobs_outside_locks),
 		cmocka_unit_test(test_stop_on_worker_during_stop),
+		cmocka_unit_test(test_process_calls_serialized),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

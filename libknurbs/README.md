@@ -109,10 +109,11 @@ For plugin authors (`node_type`, `node_instance`):
 
 - Calls into one instance are ordered `activate`, `process`*, `deactivate`, `activate`, ... `update()` is only called
   when no other call into that instance is in flight, and no call starts before it returned: `update()` is never
-  concurrent with `process()` or `active_inputs()` of that instance. `process()` calls for one instance can overlap
-  when different roots (or a tick of an older plan and one of a newer plan) reach it for different timestamps; for one
-  timestamp and plan generation a node runs once. A node shared by several roots must therefore be safe against
-  `process()` on two threads, or its roots ticked from one thread. `deactivate()` waits for the processes in flight.
+  concurrent with `process()` or `active_inputs()` of that instance. `process()` calls into one instance never
+  overlap: when different roots (or a tick of an older plan and one of a newer plan) reach it for different
+  timestamps, they run one after another, in the order the threads get there, which need not be timestamp order. For
+  one timestamp and plan generation a node runs once. `active_inputs()` (which is `const`) may run on another thread
+  while `process()` does, and may be called before `activate()`. `deactivate()` waits for the calls in flight.
 - Two instances of one node may overlap briefly across a plan swap: the old one finishes the processes of ticks that
   started before the swap while the new one starts. They must not share unsynchronised state.
 - `wanted_format()` and `output_formats()` are called while compiling, with the settings of the plan being compiled,
@@ -125,7 +126,8 @@ For plugin authors (`node_type`, `node_instance`):
   outputs give the fallback value. A plan with different settings for the node re-enables it. A throw from the
   `deactivate()` of a replaced instance is only logged as a warning.
 - The executor never calls plugin code with one of its locks held (see `source/README.md`). Plugin code may therefore
-  call back into the executor (`result()`, `timings()`, `disabled()`), except for `set_plan()` as above.
+  call back into the executor (`result()`, `timings()`, `disabled()`), except for `set_plan()` as above and
+  `tick()`: a tick from inside `process()` can need that same instance again and wait for itself.
 - The interfaces carry no raw pointers or plugin-owned buffers, so a node can be proxied out of process.
 
 ## Building standalone

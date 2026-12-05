@@ -49,7 +49,12 @@ namespace knurbs::graph::detail {
 				continue;
 			}
 			if (life_ == life_state::active || !process) {
+				if (process && processing_) {
+					changed_.wait(guard); // one process() at a time
+					continue;
+				}
 				++in_flight_;
+				processing_ = processing_ || process;
 				return step::run;
 			}
 			if (retired_) {
@@ -64,12 +69,15 @@ namespace knurbs::graph::detail {
 		}
 	}
 
-	void instance_holder::end() noexcept
+	void instance_holder::end(bool process) noexcept
 	{
 		bool due = false;
 		{
 			std::lock_guard guard(lock_);
 			--in_flight_;
+			if (process) {
+				processing_ = false;
+			}
 			due = retire_due();
 			changed_.notify_all();
 		}

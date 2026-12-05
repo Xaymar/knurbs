@@ -491,7 +491,7 @@ namespace knurbs::graph {
 					dispatch_result<std::vector<std::string>> wanted;
 					if (enter_instance(p, n->second, false)) {
 						wanted = dispatch(n->second, [&](node_instance& i) { return i.active_inputs(info); });
-						n->second->holder->end();
+						n->second->holder->end(false);
 					}
 					if (wanted && !wanted->empty()) {
 						a.all    = false;
@@ -791,7 +791,7 @@ namespace knurbs::graph {
 						instance_holder& holder;
 						~running()
 						{
-							holder.end();
+							holder.end(true);
 						}
 					} in_flight{*n->holder};
 					auto r = dispatch(

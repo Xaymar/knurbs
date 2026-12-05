@@ -36,8 +36,10 @@ namespace knurbs::graph {
 	// on the workers and on the thread that called tick(), which takes part instead of only waiting; the next level
 	// starts when the level before is done. Nodes that break cycles run first. Several threads may tick different
 	// roots at once; they share the workers, and a node another thread is already running is waited for, not run
-	// again. A node must not block on another node of the graph. After stop() a tick still works, on the calling
-	// thread alone (it does not throw and does not hang).
+	// again. process() of one instance is never called twice at once: ticks of different roots that reach it take turns,
+	// in the order they get there (not necessarily timestamp order). A node must not block on another node of the graph,
+	// nor tick() from inside its own process(). After stop() a tick still works, on the calling thread alone (it does
+	// not throw and does not hang).
 	//
 	// Activity: at the start of a tick the executor walks back from the root and asks each node on the way for its
 	// active_inputs(); only nodes that are reached run, and an input a node did not ask for is absent from its inputs.

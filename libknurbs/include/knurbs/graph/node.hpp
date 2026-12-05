@@ -119,11 +119,14 @@ namespace knurbs::graph {
 		{
 			return offered;
 		}
-		// The inputs needed for this tick; empty means all connected inputs.
+		// The inputs needed for this tick; empty means all connected inputs. May be called before activate(), and on
+		// another thread while process() runs.
 		virtual std::vector<std::string> active_inputs(const tick_info& tick) const;
 		virtual void                     activate() {}
 		virtual void                     deactivate() {}
-		virtual value_map                process(process_context& ctx) = 0;
+		// Never called twice at once for one instance; calls for different timestamps (ticks of different roots) come
+		// in the order the threads get to the instance, not necessarily in timestamp order.
+		virtual value_map process(process_context& ctx) = 0;
 	};
 
 } // namespace knurbs::graph
