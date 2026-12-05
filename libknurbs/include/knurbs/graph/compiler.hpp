@@ -1,0 +1,50 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "knurbs/export.hpp"
+#include "knurbs/graph/graph.hpp"
+#include "knurbs/graph/node.hpp"
+#include "knurbs/graph/plan.hpp"
+#include "knurbs/object.hpp"
+#include "knurbs/ref.hpp"
+#include "knurbs/registry.hpp"
+
+namespace knurbs::graph {
+
+	namespace detail {
+		class instance_store_impl;
+	}
+
+	// The node instances of a graph, kept across compiles so that nodes keep their state when the graph is edited.
+	// Shared by the compiler and the executor. Thread-safe.
+	class KNURBS_API instance_store : public object {
+		// Only created by create().
+		instance_store() noexcept = default;
+		friend class detail::instance_store_impl;
+
+		public:
+		static ref<instance_store> create();
+
+		// The instance kept for `node`; empty when there is none.
+		ref<node_instance> find(node_id node) const;
+	};
+
+	struct compile_options {
+		std::uint32_t max_repeat_count = 64;
+		std::size_t   max_steps        = 4096;
+	};
+
+	// Compiles `snap` into a plan. Instances are taken from `store` (and created in it for new nodes).
+	//
+	// Nodes whose type is missing, whose required input is unconnected or fed only by disabled nodes, or whose type
+	// throws while being asked for its ports or instance, are disabled with a diagnostic; that propagates downstream
+	// through required inputs. Instances are created for every node whose type is registered, enabled or not, since a
+	// node that is disabled for its inputs may be enabled by the next edit.
+	//
+	// Throws error::invalid_argument for a cycle that no `breaks_cycles` node breaks; the message lists the IDs of the
+	// nodes of the cycle, in order.
+	KNURBS_API ref<plan> compile(const snapshot& snap, const registry& types, instance_store& store, const compile_options& options = {});
+
+} // namespace knurbs::graph

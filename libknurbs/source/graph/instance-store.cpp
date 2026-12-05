@@ -1,0 +1,61 @@
+#include "instance-store.hpp"
+
+#include <utility>
+
+namespace knurbs::graph {
+
+	namespace detail {
+
+		ref<node_instance> instance_store_impl::find(node_id node) const
+		{
+			std::lock_guard lock(mutex_);
+			auto            it = entries_.find(node);
+			return it == entries_.end() ? ref<node_instance>() : it->second.instance;
+		}
+
+		ref<node_instance> instance_store_impl::acquire(node_id node, std::string_view type_id, const node_type& type, const data& settings)
+		{
+			std::string json = settings.to_json();
+
+			ref<node_instance> existing;
+			bool               changed = false;
+			{
+				std::lock_guard lock(mutex_);
+				auto            it = entries_.find(node);
+				if (it != entries_.end() && it->second.type_id == type_id) {
+					existing = it->second.instance;
+					changed  = it->second.settings_json != json;
+				}
+			}
+
+			if (existing) {
+				if (changed) {
+					existing->update(settings);
+					std::lock_guard lock(mutex_);
+					auto            it = entries_.find(node);
+					if (it != entries_.end() && it->second.instance.get() == existing.get()) {
+						it->second.settings_json = std::move(json);
+					}
+				}
+				return existing;
+			}
+
+			ref<node_instance> created = type.create(settings);
+			std::lock_guard    lock(mutex_);
+			entries_[node] = entry{std::string(type_id), std::move(json), created};
+			return created;
+		}
+
+	} // namespace detail
+
+	ref<node_instance> instance_store::find(node_id node) const
+	{
+		return static_cast<const detail::instance_store_impl*>(this)->find(node);
+	}
+
+	ref<instance_store> instance_store::create()
+	{
+		return make<detail::instance_store_impl>();
+	}
+
+} // namespace knurbs::graph

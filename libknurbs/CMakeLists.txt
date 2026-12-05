@@ -58,11 +58,17 @@ target_sources(
     source/data-impl.hpp
     source/data.cpp
     source/error.cpp
+    source/graph/compiler.cpp
+    source/graph/core-nodes.cpp
+    source/graph/core-nodes.hpp
     source/graph/domain-impl.hpp
     source/graph/domain.cpp
     source/graph/graph-impl.hpp
     source/graph/graph.cpp
+    source/graph/instance-store.cpp
+    source/graph/instance-store.hpp
     source/graph/node.cpp
+    source/graph/plan-impl.hpp
     source/graph/types.cpp
     source/graph/typing.cpp
     source/graph/typing.hpp

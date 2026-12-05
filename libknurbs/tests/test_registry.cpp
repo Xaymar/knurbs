@@ -70,7 +70,7 @@ namespace {
 		r.add(make_type("com.example.f", type_kind::service));
 
 		auto sources = r.list(type_kind::node);
-		assert_int_equal(sources.size(), 2);
+		assert_int_equal(sources.size(), 3); // and the core node type previous-frame
 		assert_true(sources[0]->id() == "com.example.a");
 		assert_true(sources[1]->id() == "com.example.b");
 		assert_int_equal(r.list(type_kind::service).size(), 1);
@@ -105,7 +105,7 @@ namespace {
 		auto& r = c->registry();
 		r.add(make_type("com.example.a"));
 		KNURBS_ASSERT_THROWS(r.add(make_type("com.example.a", type_kind::service)), knurbs::error::already_exists);
-		assert_int_equal(r.list(type_kind::node).size(), 1);
+		assert_int_equal(r.list(type_kind::node).size(), 2);
 	}
 
 	void test_alias_resolves(void**)
@@ -247,7 +247,7 @@ namespace {
 		auto& r = c->registry();
 		r.add(knurbs::make<calling_back>(c.get()), "m");
 		assert_int_equal(r.list(type_kind::service).size(), 1);
-		assert_int_equal(r.list(type_kind::node).size(), 0);
+		assert_int_equal(r.list(type_kind::node).size(), 1); // previous-frame
 		assert_true(static_cast<bool>(r.find("com.example.cb")));
 		r.remove_module("m");
 	}
@@ -339,7 +339,7 @@ namespace {
 			t.join();
 		}
 		assert_int_equal(bad.load(), 0);
-		assert_int_equal(r.list(type_kind::node).size(), 1);
+		assert_int_equal(r.list(type_kind::node).size(), 2);
 	}
 
 } // namespace
