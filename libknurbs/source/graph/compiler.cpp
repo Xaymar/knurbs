@@ -184,7 +184,8 @@ namespace knurbs::graph {
 
 	ref<plan> compile(const snapshot& source, const registry& types, instance_store& store, const compile_options& options)
 	{
-		ref<snapshot>   expanded  = detail::expand_subgraphs(source, types, options);
+		std::map<node_id, std::string> expansion_failures; // nodes that stay unexpanded, with the reason
+		ref<snapshot>   expanded  = detail::expand_subgraphs(source, types, options, expansion_failures);
 		const snapshot& snap      = expanded ? *expanded : source;
 		auto&           instances = static_cast<detail::instance_store_impl&>(store);
 		auto& nodes     = snap.nodes();
@@ -258,8 +259,11 @@ namespace knurbs::graph {
 			} catch (...) {
 				ni.reason = "node type " + rec.type_id + " failed";
 			}
-			// A template node that is still here was not found in the library.
-			if (ni.reason.empty() && rec.type_id == template_node_type_id) {
+			// A repeat or template node that is still here could not be expanded, or (a template) was not found in the
+			// library.
+			if (auto failure = expansion_failures.find(rec.id); failure != expansion_failures.end()) {
+				ni.reason = failure->second;
+			} else if (ni.reason.empty() && rec.type_id == template_node_type_id) {
 				auto use  = detail::read_template_use(*rec.settings);
 				ni.reason = "missing template " + use.id + " " + std::to_string(use.version);
 			}

@@ -58,10 +58,14 @@ namespace knurbs::graph {
 	//
 	// Repeat groups and template nodes are expanded first (see template_node_type_id), nested ones too, and
 	// `max_steps` bounds the nodes of the result. A template node whose template is not in `options.templates` is
-	// disabled with "missing template <id> <version>" and keeps its wires.
+	// disabled with "missing template <id> <version>" and keeps its wires. A node that cannot be expanded is disabled
+	// the same way, with the reason ("repeat: ..." or "template <id>: ..."): a repeat node with malformed settings or a
+	// count outside 1 to `max_repeat_count`, a template that is malformed, of another domain, contains itself (the
+	// message lists the template IDs of the cycle) or has a parameter whose value is of another type than the setting
+	// it overrides, and an expansion past `max_steps` nodes.
 	//
 	// Throws error::invalid_argument for a cycle that no `breaks_cycles` node breaks (the message lists the IDs of the
-	// nodes of the cycle, in order) and for a template that contains itself (the message lists the template IDs).
+	// nodes of the cycle, in order).
 	KNURBS_API ref<plan> compile(const snapshot& snap, const registry& types, instance_store& store, const compile_options& options = {});
 
 } // namespace knurbs::graph

@@ -261,37 +261,90 @@ namespace knurbs::graph {
 			return {};
 		}
 
+		value_kind value_kind_of(const data& d, std::string_view key)
+		{
+			if (!d.has(key)) {
+				return value_kind::none;
+			}
+			// The getters throw error::invalid_argument for a value of another type; get_double takes an integer too, so
+			// integers are asked for first.
+			auto is = [](auto get) {
+				try {
+					get();
+					return true;
+				} catch (const error::invalid_argument&) {
+					return false;
+				}
+			};
+			if (is([&] { d.get_bool(key); })) {
+				return value_kind::boolean;
+			}
+			if (is([&] { d.get_int(key); })) {
+				return value_kind::integer;
+			}
+			if (is([&] { d.get_double(key); })) {
+				return value_kind::real;
+			}
+			if (is([&] { d.get_string(key); })) {
+				return value_kind::string;
+			}
+			if (is([&] { d.get_object(key); })) {
+				return value_kind::object;
+			}
+			return value_kind::array;
+		}
+
+		std::string describe_kind(value_kind kind)
+		{
+			switch (kind) {
+			case value_kind::none:
+				return "nothing";
+			case value_kind::boolean:
+				return "a bool";
+			case value_kind::integer:
+				return "an integer";
+			case value_kind::real:
+				return "a number";
+			case value_kind::string:
+				return "a string";
+			case value_kind::object:
+				return "an object";
+			case value_kind::array:
+				return "an array";
+			}
+			return "a value";
+		}
+
 		// Copies the value of `key` of `from` to `to`, whatever its type.
 		bool copy_value(const data& from, std::string_view from_key, data& to, std::string_view key)
 		{
-			if (!from.has(from_key)) {
+			switch (value_kind_of(from, from_key)) {
+			case value_kind::none:
 				return false;
-			}
-			try {
+			case value_kind::boolean:
 				to.set_bool(key, from.get_bool(from_key));
-			} catch (const error::invalid_argument&) {
-				try {
-					to.set_int(key, from.get_int(from_key));
-				} catch (const error::invalid_argument&) {
-					try {
-						to.set_double(key, from.get_double(from_key));
-					} catch (const error::invalid_argument&) {
-						try {
-							to.set_string(key, from.get_string(from_key));
-						} catch (const error::invalid_argument&) {
-							try {
-								to.set_object(key, from.get_object(from_key)->clone());
-							} catch (const error::invalid_argument&) {
-								auto copy  = data_array::create();
-								auto array = from.get_array(from_key);
-								for (std::size_t i = 0; i < array->size(); ++i) {
-									copy->push_back(array->at(i)->clone());
-								}
-								to.set_array(key, copy);
-							}
-						}
-					}
+				break;
+			case value_kind::integer:
+				to.set_int(key, from.get_int(from_key));
+				break;
+			case value_kind::real:
+				to.set_double(key, from.get_double(from_key));
+				break;
+			case value_kind::string:
+				to.set_string(key, from.get_string(from_key));
+				break;
+			case value_kind::object:
+				to.set_object(key, from.get_object(from_key)->clone());
+				break;
+			case value_kind::array: {
+				auto copy  = data_array::create();
+				auto array = from.get_array(from_key);
+				for (std::size_t i = 0; i < array->size(); ++i) {
+					copy->push_back(array->at(i)->clone());
 				}
+				to.set_array(key, copy);
+				break;
+			}
 			}
 			return true;
 		}

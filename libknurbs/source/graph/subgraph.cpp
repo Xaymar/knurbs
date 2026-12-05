@@ -38,11 +38,10 @@ namespace knurbs::graph::detail {
 			const registry&        types_;
 			const compile_options& options_;
 			const node_record&     repeat_;
-			std::string            name_;
 
 			[[noreturn]] void fail(const std::string& why) const
 			{
-				throw error::invalid_argument("repeat " + name_ + ": " + why);
+				throw error::invalid_argument("repeat: " + why);
 			}
 
 			uuid iteration_id(std::uint64_t i, const uuid& inner) const
@@ -105,7 +104,7 @@ namespace knurbs::graph::detail {
 
 			public:
 			expander(const registry& types, const compile_options& options, const node_record& repeat)
-				: types_(types), options_(options), repeat_(repeat), name_(repeat.id.to_string())
+				: types_(types), options_(options), repeat_(repeat)
 			{}
 
 			// `total` is the number of nodes the graph has now, this one included.
@@ -113,7 +112,7 @@ namespace knurbs::graph::detail {
 			{
 				std::uint64_t count = 0;
 				{
-					auto n = read_int(*repeat_.settings, "count", "repeat " + name_);
+					auto n = read_int(*repeat_.settings, "count", "repeat");
 					if (n < 1 || static_cast<std::uint64_t>(n) > options_.max_repeat_count) {
 						fail("count " + std::to_string(n) + " is not within 1 to " + std::to_string(options_.max_repeat_count));
 					}
@@ -122,12 +121,8 @@ namespace knurbs::graph::detail {
 
 				repeat_spec spec;
 				subgraph    sub;
-				try {
-					spec = parse_repeat_ports(*repeat_.settings);
-					sub  = parse_subgraph(*read_object(*repeat_.settings, "graph", "repeat"));
-				} catch (const error::invalid_argument& e) {
-					fail(e.what());
-				}
+				spec = parse_repeat_ports(*repeat_.settings);
+				sub  = parse_subgraph(*read_object(*repeat_.settings, "graph", "repeat"));
 
 				std::map<pin_id, bool> pins; // pin -> is an output
 				for (auto& n : sub.nodes) {
@@ -222,7 +217,7 @@ namespace knurbs::graph::detail {
 
 			[[noreturn]] void fail(const std::string& why) const
 			{
-				throw error::invalid_argument("template " + resolved_.header.id + " (node " + node_.id.to_string() + "): " + why);
+				throw error::invalid_argument("template " + resolved_.header.id + ": " + why);
 			}
 
 			uuid derived(const uuid& inner) const
@@ -292,9 +287,19 @@ namespace knurbs::graph::detail {
 						continue;
 					}
 					auto target = std::ranges::find(result.nodes, derived(p.node), &node_record::id);
-					if (target != result.nodes.end()) {
-						copy_value(*node_.settings, p.name, *target->settings, p.key);
+					if (target == result.nodes.end()) {
+						fail("parameter " + p.name + " is for the node " + p.node.to_string() + ", which the template does not have");
 					}
+					// The value must be of the type of the setting it overrides, when the node has that setting.
+					auto given = value_kind_of(*node_.settings, p.name);
+					if (target->settings->has(p.key)) {
+						auto own = value_kind_of(*target->settings, p.key);
+						if (own != given) {
+							fail("parameter " + p.name + " is " + describe_kind(given) + ", but the setting " + p.key + " it overrides is "
+								 + describe_kind(own));
+						}
+					}
+					copy_value(*node_.settings, p.name, *target->settings, p.key);
 				}
 				for (auto& p : resolved_.header.inputs) {
 					if (auto* outer = pin_of_node(p.name, false)) {
@@ -415,7 +420,7 @@ namespace knurbs::graph::detail {
 		return result;
 	}
 
-	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options)
+	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed)
 	{
 		auto is_repeat   = [](const node_record& n) { return !n.missing && n.type_id == repeat_type_id; };
 		auto is_template = [](const node_record& n) { return !n.missing && n.type_id == template_node_type_id; };
@@ -432,7 +437,7 @@ namespace knurbs::graph::detail {
 		bool                                        changed = false;
 		for (;;) {
 			auto it = std::ranges::find_if(g.nodes, [&](const node_record& n) {
-				return is_repeat(n) || (is_template(n) && !unresolved.contains(n.id));
+				return !failed.contains(n.id) && (is_repeat(n) || (is_template(n) && !unresolved.contains(n.id)));
 			});
 			if (it == g.nodes.end()) {
 				break;
@@ -442,25 +447,34 @@ namespace knurbs::graph::detail {
 			auto        parent = inside.find(node.id);
 			auto        chain  = parent != inside.end() ? parent->second : std::vector<std::string>();
 
+			// A node that cannot be expanded stays as it is, with the reason: the compiler disables it.
 			expansion e;
-			if (is_repeat(node)) {
-				e = expander(types, options, node).expand(g.nodes.size());
-			} else {
-				resolved_template resolved = resolve_template(options.templates.get(), *node.settings);
-				if (!resolved.file) {
-					unresolved.insert(node.id);
-					continue;
-				}
-				const std::string& id = resolved.header.id;
-				if (std::ranges::find(chain, id) != chain.end()) {
-					std::string path;
-					for (auto& c : chain) {
-						path += c + " -> ";
+			try {
+				if (is_repeat(node)) {
+					e = expander(types, options, node).expand(g.nodes.size());
+				} else {
+					resolved_template resolved = resolve_template(options.templates.get(), *node.settings);
+					if (!resolved.file) {
+						unresolved.insert(node.id);
+						continue;
 					}
-					throw error::invalid_argument("template " + id + " contains itself: " + path + id);
+					const std::string& id = resolved.header.id;
+					if (std::ranges::find(chain, id) != chain.end()) {
+						std::string path;
+						for (auto& c : chain) {
+							path += c + " -> ";
+						}
+						failed.emplace(node.id, "template " + id + ": contains itself: " + path + id);
+						continue;
+					}
+					chain.push_back(id);
+					e = template_expander(options, node, resolved, snap.domain()).expand(g.nodes.size());
 				}
-				chain.push_back(id);
-				e = template_expander(options, node, resolved, snap.domain()).expand(g.nodes.size());
+			} catch (const std::exception& ex) {
+				std::string what = ex.what();
+				std::string kind = is_repeat(node) ? "repeat" : "template";
+				failed.emplace(node.id, what.starts_with(kind) ? what : kind + ": " + what);
+				continue;
 			}
 			for (auto& n : e.nodes) {
 				inside[n.id] = chain;

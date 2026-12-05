@@ -364,16 +364,21 @@ static void test_nested_template_cycle_rejected(void**)
 	f.lib->add(make("com.example.a", "com.example.b"));
 	f.lib->add(make("com.example.b", "com.example.a"));
 
+	// The use that closes the cycle is disabled (and with it what it feeds); the compile goes on.
 	node_id src, snk;
 	f.between(uses("com.example.a"), src, snk);
-	try {
-		f.compile_now();
-		fail_msg("a template cycle compiled");
-	} catch (const knurbs::error::invalid_argument& e) {
-		std::string what = e.what();
-		assert_true(what.find("com.example.a") != std::string::npos);
-		assert_true(what.find("com.example.b") != std::string::npos);
+	auto p = f.compile_now();
+	assert_true(std::ranges::count(p->order(), src) == 1);
+	bool found = false;
+	for (auto& d : p->disabled()) {
+		if (d.message.find("contains itself") != std::string::npos) {
+			found = true;
+			assert_true(d.message.find("com.example.a") != std::string::npos);
+			assert_true(d.message.find("com.example.b") != std::string::npos);
+		}
 	}
+	assert_true(found);
+	assert_true(std::ranges::any_of(p->disabled(), [&](const diagnostic& d) { return d.node == snk; }));
 }
 
 static void test_template_with_repeat_inside(void**)
@@ -431,10 +436,13 @@ static void test_steps_limit_counts_templates(void**)
 	auto    file = plus(f, "com.example.plus", 1, 1, 1);
 	f.lib->add(file);
 	node_id src, snk;
-	f.between(template_node_settings(*file), src, snk);
-	auto o      = f.options();
+	auto    tpl = f.between(template_node_settings(*file), src, snk);
+	auto    o   = f.options();
 	o.max_steps = 3; // source, sink and two nodes of the template
-	KNURBS_ASSERT_THROWS(compile(*f.g->snapshot(), f.c->registry(), *f.store, o), knurbs::error::invalid_argument);
+	auto p      = compile(*f.g->snapshot(), f.c->registry(), *f.store, o);
+	assert_int_equal(p->disabled().size(), 2); // the sink and the template node
+	assert_true(p->disabled()[1].node == tpl);
+	assert_string_equal(p->disabled()[1].message.c_str(), "template com.example.plus: expands to 4 nodes, more than 3");
 	o.max_steps = 4;
 	assert_true(compile(*f.g->snapshot(), f.c->registry(), *f.store, o)->disabled().empty());
 }
@@ -520,6 +528,60 @@ static void test_export_follows_repeat_and_skips_missing(void**)
 	assert_true(ids_of(*collection) == std::vector<std::string>({"com.example.inner"}));
 }
 
+// A template that cannot be expanded disables its node with a diagnostic, and the rest of the graph compiles.
+static void test_template_failures_disable_node(void**)
+{
+	auto diag = [](const plan& p, node_id n) {
+		for (auto& d : p.disabled()) {
+			if (d.node == n) {
+				return d.message;
+			}
+		}
+		return std::string();
+	};
+	// Another domain than the graph's.
+	{
+		fixture         f;
+		auto            numbers = graph::create(f.c, "com.example.numbers");
+		auto            k       = numbers->add_node("com.example.fake.const", data::create());
+		template_header h;
+		h.id      = "com.example.numbers";
+		h.version = 1;
+		h.outputs = {{"out", "int", numbers->pin({k, "out"})}};
+		auto file = to_data(*numbers->snapshot(), h);
+		f.lib->add(file);
+		auto tpl = f.g->add_node(template_node_type_id, template_node_settings(*file));
+		auto p   = f.compile_now();
+		assert_string_equal(diag(*p, tpl).c_str(),
+			"template com.example.numbers: is for the domain com.example.numbers, not com.xaymar.knurbs.graph.pipeline");
+	}
+	// A parameter of another type than the setting it overrides.
+	{
+		fixture f;
+		auto    file = plus(f, "com.example.plus", 1, 1, 1, true);
+		f.lib->add(file);
+		auto settings = template_node_settings(*file);
+		settings->set_string("amount", "five");
+		node_id src, snk;
+		auto    tpl = f.between(settings, src, snk);
+		auto    p   = f.compile_now();
+		assert_string_equal(diag(*p, tpl).c_str(), "template com.example.plus: parameter amount is a string, but the setting add it overrides is an integer");
+		assert_false(diag(*p, snk).empty());
+		assert_true(std::ranges::count(p->order(), src) == 1);
+	}
+	// An empty object or array is a value like any other: of the wrong type here.
+	{
+		fixture f;
+		auto    file = plus(f, "com.example.plus", 1, 1, 1, true);
+		f.lib->add(file);
+		auto settings = template_node_settings(*file);
+		settings->set_array("amount", data_array::create());
+		node_id src, snk;
+		auto    tpl = f.between(settings, src, snk);
+		assert_string_equal(diag(*f.compile_now(), tpl).c_str(), "template com.example.plus: parameter amount is an array, but the setting add it overrides is an integer");
+	}
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -535,6 +597,7 @@ int main()
 		cmocka_unit_test(test_missing_template_disabled_keeps_wires),
 		cmocka_unit_test(test_nested_templates),
 		cmocka_unit_test(test_nested_template_cycle_rejected),
+		cmocka_unit_test(test_template_failures_disable_node),
 		cmocka_unit_test(test_template_with_repeat_inside),
 		cmocka_unit_test(test_steps_limit_counts_templates),
 		cmocka_unit_test(test_export_packs_non_bundled),

@@ -43,6 +43,20 @@ namespace knurbs::graph::detail {
 	};
 	resolved_template resolve_template(const template_library* library, const data& settings);
 
+	// The type of a value of a settings tree.
+	enum class value_kind : std::uint8_t {
+		none, // no value
+		boolean,
+		integer,
+		real,
+		string,
+		object,
+		array,
+	};
+	value_kind value_kind_of(const data& d, std::string_view key);
+	// "a bool", "an integer", ... for messages.
+	std::string describe_kind(value_kind kind);
+
 	// Copies the value of `from_key` of `from` (of whatever type) to `to_key` of `to`; false when `from` has none.
 	bool copy_value(const data& from, std::string_view from_key, data& to, std::string_view to_key);
 

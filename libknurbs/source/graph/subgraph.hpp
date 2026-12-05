@@ -80,11 +80,12 @@ namespace knurbs::graph::detail {
 	// subgraph, and replaces every template node (see template_node_type_id) that `options.templates` can resolve with
 	// the inside of its template, until neither is left (a template may hold repeat groups, and a repeat group's
 	// subgraph may use templates). Returns the snapshot of the result; empty when nothing was expanded. A template
-	// node that cannot be resolved stays. Throws
-	// error::invalid_argument for a repeat node with malformed settings, a count outside 1 to
-	// `options.max_repeat_count`, a template that is malformed or contains itself (the message lists the template IDs
-	// of the cycle), or when the nodes of the result would exceed `options.max_steps`; the message names the repeat
-	// or template node.
-	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options);
+	// node that cannot be resolved stays.
+	//
+	// A node that cannot be expanded stays too, and `failed` gets the reason for it ("repeat: ..." or
+	// "template <id>: ..."): a repeat node with malformed settings or a count outside 1 to `options.max_repeat_count`,
+	// a template that is malformed, of another domain, contains itself (the message lists the template IDs of the
+	// cycle) or has a parameter of the wrong type, and an expansion past `options.max_steps` nodes.
+	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed);
 
 } // namespace knurbs::graph::detail

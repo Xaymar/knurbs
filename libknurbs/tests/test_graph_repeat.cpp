@@ -109,6 +109,17 @@ namespace {
 		return std::ranges::find(v, n) != v.end();
 	}
 
+	// The diagnostic of `n` in `p`; empty when it is enabled.
+	std::string diag_of(const plan& p, const node_id& n)
+	{
+		for (auto& d : p.disabled()) {
+			if (d.node == n) {
+				return d.message;
+			}
+		}
+		return {};
+	}
+
 	// src -> repeat -> sink, the repeat being a carried chain of `n`.
 	node_id chain_in_graph(fixture& f, const repeat_def& r, node_id& src, node_id& sink)
 	{
@@ -258,18 +269,15 @@ static void test_repeat_reverse_iteration_index(void**)
 
 static void test_repeat_count_limits(void**)
 {
+	// A count out of range disables the repeat node (and what it feeds), it does not fail the compile.
 	for (std::int64_t count : {0, -1, 65}) {
 		fixture f;
-		auto    add = pass_node(add_id);
-		auto    rep = f.node(repeat_id, carried_chain(add, count).settings());
-		std::string msg;
-		try {
-			f.compile_now();
-			fail_msg("count %lld did not throw", static_cast<long long>(count));
-		} catch (const knurbs::error::invalid_argument& e) {
-			msg = e.what();
-		}
-		assert_true(msg.find(rep.to_string()) != std::string::npos);
+		node_id src, sink;
+		auto    rep = chain_in_graph(f, carried_chain(pass_node(add_id), count), src, sink);
+		auto    p   = f.compile_now();
+		assert_string_equal(diag_of(*p, rep).c_str(), ("repeat: count " + std::to_string(count) + " is not within 1 to 64").c_str());
+		assert_false(diag_of(*p, sink).empty());
+		assert_true(contains(p->order(), src));
 	}
 
 	{
@@ -284,19 +292,12 @@ static void test_repeat_count_limits(void**)
 		auto    rep = f.node(repeat_id, carried_chain(pass_node(add_id), 4).settings());
 		compile_options options;
 		options.max_repeat_count = 3;
-		KNURBS_ASSERT_THROWS(f.compile_now(options), knurbs::error::invalid_argument);
+		assert_false(diag_of(*f.compile_now(options), rep).empty());
 		options.max_repeat_count = 4;
 		options.max_steps        = 3;
-		std::string msg;
-		try {
-			f.compile_now(options);
-			fail_msg("no throw");
-		} catch (const knurbs::error::invalid_argument& e) {
-			msg = e.what();
-		}
-		assert_true(msg.find(rep.to_string()) != std::string::npos);
+		assert_string_equal(diag_of(*f.compile_now(options), rep).c_str(), "repeat: expands to 4 nodes, more than 3");
 		options.max_steps = 4;
-		assert_non_null(f.compile_now(options).get());
+		assert_true(diag_of(*f.compile_now(options), rep).empty());
 	}
 }
 
@@ -310,8 +311,11 @@ static void test_repeat_nested_steps_multiply(void**)
 	repeat_def outer;
 	outer.count = 64;
 	outer.graph = graph_data({inner, beside});
-	f.node(repeat_id, outer.settings());
-	KNURBS_ASSERT_THROWS(f.compile_now(), knurbs::error::invalid_argument);
+	auto too_many = f.node(repeat_id, outer.settings());
+	auto p        = f.compile_now();
+	// The outer group expands (128 nodes); each inner one then finds the limit reached at some point, and stays.
+	assert_false(contains(p->order(), too_many));
+	assert_true(std::ranges::any_of(p->disabled(), [](const diagnostic& d) { return d.message.starts_with("repeat: expands to "); }));
 
 	// Without the extra nodes it is exactly 4096.
 	fixture    g;
@@ -413,14 +417,8 @@ static void test_repeat_malformed_settings(void**)
 	// A carried output that is not a pin of the graph.
 	def.carry[0].output_pin = uuid::generate();
 	auto rep                = f.node(repeat_id, def.settings());
-	std::string msg;
-	try {
-		f.compile_now();
-		fail_msg("no throw");
-	} catch (const knurbs::error::invalid_argument& e) {
-		msg = e.what();
-	}
-	assert_true(msg.find(rep.to_string()) != std::string::npos);
+	auto msg                = diag_of(*f.compile_now(), rep);
+	assert_true(msg.starts_with("repeat: v refers to "));
 
 	// A graph without `nodes` is as malformed as a missing count.
 	fixture g;
@@ -430,8 +428,8 @@ static void test_repeat_malformed_settings(void**)
 	g.node(repeat_id, settings);
 	assert_non_null(g.compile_now().get());
 	settings->erase("count");
-	g.node(repeat_id, settings);
-	KNURBS_ASSERT_THROWS(g.compile_now(), knurbs::error::invalid_argument);
+	auto no_count = g.node(repeat_id, settings);
+	assert_string_equal(diag_of(*g.compile_now(), no_count).c_str(), "repeat: missing count");
 }
 
 int main()
