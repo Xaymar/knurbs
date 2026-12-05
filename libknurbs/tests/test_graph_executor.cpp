@@ -763,11 +763,63 @@ static void test_process_calls_back_into_executor(void**)
 	assert_int_equal(f.recorded().size(), 20);
 }
 
+// What set_plan logs (a keep-active that is not a bool) is logged after its locks are gone: here the log sink sets a
+// plan itself.
+static void test_set_plan_logs_outside_locks(void**)
+{
+	struct shared {
+		std::atomic<bool>  armed{false};
+		std::atomic<bool>  nested{false};
+		ref<executor>      exec;
+		ref<plan>          p;
+	};
+	auto            state = std::make_shared<shared>();
+	core::options   o{"config", "cache"};
+	o.sink = [state](knurbs::log::level, std::string_view text) noexcept {
+		if (state->armed.load() && text.find("keep-active") != std::string_view::npos && !state->nested.exchange(true)) {
+			try {
+				state->exec->set_plan(state->p);
+			} catch (...) {
+			}
+		}
+	};
+	auto c = core::create(std::move(o));
+	register_fakes(*c);
+	auto store = instance_store::create();
+	auto g     = graph::create(c, fakes_detail::pipeline_id);
+	auto s     = data::create();
+	s->set_int("keep-active", 1);
+	auto src = g->add_node(source_id, s);
+	auto snk = g->add_node(sink_id, data::create());
+	g->connect({src, "out"}, {snk, "in"});
+	state->exec = executor::create(c, store, {});
+	state->p    = compile(*g->snapshot(), c->registry(), *store);
+	state->armed.store(true);
+
+	auto done = std::make_shared<std::atomic<bool>>(false);
+	std::thread([state, done] {
+		state->exec->set_plan(state->p);
+		done->store(true);
+	}).detach();
+	auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!done->load() && std::chrono::steady_clock::now() < limit) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	if (!done->load()) {
+		fail_msg("set_plan hung: it logged with a lock held");
+	}
+	assert_true(state->nested.load());
+	state->exec->stop();
+	state->exec = {};
+	state->p    = {};
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_tick_runs_chain),
 		cmocka_unit_test(test_process_calls_back_into_executor),
+		cmocka_unit_test(test_set_plan_logs_outside_locks),
 		cmocka_unit_test(test_tick_errors),
 		cmocka_unit_test(test_fan_out_runs_once),
 		cmocka_unit_test(test_two_roots_same_time_once),

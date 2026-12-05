@@ -164,7 +164,7 @@ namespace knurbs::graph {
 			delete this;
 		}
 
-		ref<prepared_plan> executor_impl::prepare(const ref<plan>& p)
+		ref<prepared_plan> executor_impl::prepare(const ref<plan>& p, std::vector<std::string>& warnings)
 		{
 			auto&           impl = static_cast<const plan_impl&>(*p);
 			const snapshot& snap = *impl.snap;
@@ -210,9 +210,7 @@ namespace knurbs::graph {
 						n->keep_active = rec.settings->get_bool("keep-active");
 					} catch (const std::exception&) {
 						// Not a bool: the node is not kept active.
-						if (logger_) {
-							logger_->write(log::level::warning, "graph: node " + rec.id.to_string() + " (" + rec.type_id + "): setting keep-active is not a bool, ignored");
-						}
+						warnings.push_back("graph: node " + rec.id.to_string() + " (" + rec.type_id + "): setting keep-active is not a bool, ignored");
 					}
 				}
 				n->logger        = logger_;
@@ -328,9 +326,10 @@ namespace knurbs::graph {
 			ref<prepared_plan>                fresh;
 			ref<prepared_plan>                old;
 			std::vector<ref<instance_holder>> retired; // activated and idle: deactivated on the destruction queue
+			std::vector<std::string>          warnings;
 			{
 				std::lock_guard serial(plan_lock_);
-				fresh = prepare(p);
+				fresh = prepare(p, warnings);
 				std::lock_guard lock(mutex_);
 				old = std::exchange(current_, fresh);
 				for (auto& [id, n] : fresh->nodes) {
@@ -353,6 +352,14 @@ namespace knurbs::graph {
 							retired.push_back(n->holder);
 						}
 					}
+				}
+			}
+			for (auto& w : warnings) {
+				try {
+					if (logger_) {
+						logger_->write(log::level::warning, w);
+					}
+				} catch (...) {
 				}
 			}
 			for (auto& h : retired) {

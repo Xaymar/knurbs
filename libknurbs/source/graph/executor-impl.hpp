@@ -257,7 +257,9 @@ namespace knurbs::graph::detail {
 			std::vector<ref<instance_holder>> holders;
 		};
 
-		ref<prepared_plan> prepare(const ref<plan>& p);
+		// Under plan_lock_. What is to be logged goes to `warnings`, for the caller to log once its locks are gone (a log
+		// sink is the application's code).
+		ref<prepared_plan> prepare(const ref<plan>& p, std::vector<std::string>& warnings);
 		public:
 		// Under no executor lock: forgets the state of the nodes that are not in the current plan and that nothing else
 		// holds. Called when a prepared plan was released.
