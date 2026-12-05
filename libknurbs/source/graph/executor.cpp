@@ -109,18 +109,6 @@ namespace knurbs::graph {
 
 		} // namespace
 
-		executor_impl::garbage::~garbage()
-		{
-			if (instances.empty() || !queue) {
-				return;
-			}
-			try {
-				queue->post([list = std::move(instances)]() mutable { list.clear(); });
-			} catch (...) {
-				// The queue is stopped (or out of memory): released here.
-			}
-		}
-
 		executor_impl::executor_impl(ref<core> c, ref<instance_store> store, options opts)
 			: core_(c), destruction_(c->destruction_queue()), logger_(c->logger()), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
 		{
@@ -275,7 +263,7 @@ namespace knurbs::graph {
 				for (auto& in : n->inputs) {
 					auto producer = result->nodes.find(in.node);
 					if (producer != result->nodes.end()) {
-						producer->second->captures.push_back({in.port, n->state, n->instance, in.key});
+						producer->second->captures.push_back({in.port, n->state, n->holder, in.key});
 					}
 				}
 			}
@@ -693,7 +681,7 @@ namespace knurbs::graph {
 		{
 			value_map inputs;
 			{
-				garbage          trash(destruction_.get());
+				garbage          trash;
 				std::unique_lock lock(mutex_);
 				auto&            cache = n->state->cache;
 				auto             it    = find_entry(cache, t, n->result_gen);
@@ -782,20 +770,20 @@ namespace knurbs::graph {
 				}
 			} catch (...) {
 				// Never leave the entry running: waiters would wait forever.
-				garbage         trash(destruction_.get());
+				garbage         trash;
 				std::lock_guard lock(mutex_);
 				finish(*n, t, {}, trash);
 				throw;
 			}
 			{
-				garbage         trash(destruction_.get());
+				garbage         trash;
 				std::lock_guard lock(mutex_);
 				finish(*n, t, outputs, trash);
 			}
 			return outputs;
 		}
 
-		void executor_impl::reconcile(node_runtime& state, const ref<node_instance>& instance, garbage& trash)
+		void executor_impl::reconcile(node_runtime& state, const ref<instance_holder>& instance, garbage& trash)
 		{
 			if (state.captured_for.get() == instance.get()) {
 				return;
@@ -806,13 +794,13 @@ namespace knurbs::graph {
 				}
 			}
 			state.captures.clear();
-			trash.instances.push_back(std::move(state.captured_for));
+			trash.holders.push_back(std::move(state.captured_for));
 			state.captured_for = instance;
 		}
 
 		value_map executor_impl::captured_inputs(exec_node& n, timestamp t, garbage& trash)
 		{
-			reconcile(*n.state, n.instance, trash);
+			reconcile(*n.state, n.holder, trash);
 			value_map result;
 			for (auto& [key, list] : n.state->captures) {
 				// The latest capture before `t`; the list is sorted by time.

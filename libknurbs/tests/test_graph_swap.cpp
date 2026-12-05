@@ -42,6 +42,7 @@ namespace {
 	struct lifetime {
 		ref<knurbs::thread::task_queue> queue; // the destruction queue
 		std::atomic<int>                deactivated{0};
+		std::atomic<int>                deactivated_on_queue{0};
 		std::atomic<int>                destroyed{0};
 		std::atomic<int>                destroyed_on_queue{0};
 		std::function<void()>           on_deactivate; // set before the instances run
@@ -68,6 +69,9 @@ namespace {
 			void deactivate() override
 			{
 				++life_->deactivated;
+				if (life_->queue->on_queue_thread()) {
+					++life_->deactivated_on_queue;
+				}
 				if (life_->on_deactivate) {
 					life_->on_deactivate();
 				}
@@ -815,6 +819,51 @@ static void test_retire_does_not_block_queue(void**)
 	assert_true(f.settle([&] { return wait_type.stats->deactivate.load() == 1; }));
 }
 
+// The last reference to a plan may be dropped anywhere (here by the test): its instances are still released on the
+// destruction queue.
+static void test_plan_released_on_queue(void**)
+{
+	fixture f;
+	auto    gone = f.node(tracked_id);
+	auto    snk  = f.sink();
+	f.g->connect({gone, "out"}, {snk, "in"});
+	auto first = compile(*f.g->snapshot(), f.c->registry(), *f.store);
+	f.g->remove_node(snk);
+	f.g->remove_node(gone);
+	auto second = compile(*f.g->snapshot(), f.c->registry(), *f.store); // the store forgets the instance
+
+	auto& life = *f.type<tracked>(tracked_id).life;
+	first      = {};
+	assert_true(f.settle([&] { return life.destroyed.load() == 1; }));
+	assert_int_equal(life.destroyed_on_queue.load(), 1);
+	assert_int_equal(life.deactivated.load(), 0); // it was never activated
+}
+
+// An instance that is still activated when its last holder lets go (here the executor went away first) gets
+// deactivate(), on the destruction queue, before it is released there.
+static void test_active_instance_released_on_queue(void**)
+{
+	fixture f;
+	auto    gone = f.node(tracked_id);
+	auto    snk  = f.sink();
+	f.g->connect({gone, "out"}, {snk, "in"});
+	auto first = f.compile_now();
+	f.exec->tick(snk, at(0));
+	f.exec = {};
+	f.g->remove_node(snk);
+	f.g->remove_node(gone);
+	compile(*f.g->snapshot(), f.c->registry(), *f.store);
+	f.c->destruction_queue()->flush(); // the executor's plan
+
+	auto& life = *f.type<tracked>(tracked_id).life;
+	assert_int_equal(life.destroyed.load(), 0);
+	first = {};
+	assert_true(f.settle([&] { return life.destroyed.load() == 1; }));
+	assert_int_equal(life.destroyed_on_queue.load(), 1);
+	assert_int_equal(life.deactivated.load(), 1);
+	assert_int_equal(life.deactivated_on_queue.load(), 1);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -835,6 +884,8 @@ int main()
 		cmocka_unit_test(test_retire_inline_outside_plan_lock),
 		cmocka_unit_test(test_tick_does_not_wait_for_queue),
 		cmocka_unit_test(test_retire_does_not_block_queue),
+		cmocka_unit_test(test_plan_released_on_queue),
+		cmocka_unit_test(test_active_instance_released_on_queue),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

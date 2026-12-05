@@ -37,7 +37,10 @@ namespace knurbs::graph {
 	};
 
 	// Compiles `snap` into a plan. Instances are taken from `store` (and created in it for new nodes); the plan holds the
-	// instances of its enabled nodes, and the store forgets the instances of nodes that are not in `snap` any more. An
+	// instances of its enabled nodes, and the store forgets the instances of nodes that are not in `snap` any more.
+	// Whichever thread lets go of an instance last (for example by dropping the last reference to a plan), the instance
+	// is released on the destruction queue of the core `types` belongs to, after a deactivate() if it is still
+	// activated. An
 	// existing instance whose settings changed is update()d here, possibly while a running plan calls its process().
 	//
 	// Nodes whose type is missing, whose required input is unconnected or fed only by disabled nodes, or whose type

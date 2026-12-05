@@ -62,7 +62,7 @@ namespace knurbs::graph::detail {
 		// Of a node that breaks cycles: the values its inputs were given, per input key, sorted by time, and the
 		// instance they were captured for (a recreated instance starts over).
 		std::map<std::string, std::vector<capture>, std::less<>> captures;
-		ref<node_instance>                                       captured_for;
+		ref<instance_holder>                                     captured_for;
 
 		// Guarded by `lock` (never held while plugin code runs).
 		mutable std::mutex lock;
@@ -116,7 +116,7 @@ namespace knurbs::graph::detail {
 	struct capture_target {
 		std::string        port;
 		ref<node_runtime>  breaker;
-		ref<node_instance> breaker_instance;
+		ref<instance_holder> breaker_instance;
 		std::string        input;
 	};
 
@@ -242,19 +242,12 @@ namespace knurbs::graph::detail {
 		// The values of this tick so far, by node.
 		using tick_values = std::map<node_id, value_map>;
 
-		// What is dropped under mutex_: released once the lock is gone, since destructors of instances and payloads are
-		// plugin code. Declare it before the lock. Instances go to the destruction queue (when there is one): a tick
-		// never releases one.
+		// What is dropped under mutex_: released once the lock is gone, since destructors of payloads are plugin code
+		// (and a holder is deleted on the destruction queue, inline once that is stopped). Declare it before the lock.
 		struct garbage {
-			thread::task_queue*             queue = nullptr;
-			std::vector<value_map>          maps;
-			std::vector<value>              values;
-			std::vector<ref<node_instance>> instances;
-
-			explicit garbage(thread::task_queue* q) noexcept : queue(q) {}
-			garbage(const garbage&)            = delete;
-			garbage& operator=(const garbage&) = delete;
-			~garbage();
+			std::vector<value_map>            maps;
+			std::vector<value>                values;
+			std::vector<ref<instance_holder>> holders;
 		};
 
 		ref<prepared_plan> prepare(const ref<plan>& p);
@@ -271,7 +264,7 @@ namespace knurbs::graph::detail {
 		// Calls deactivate() on the nodes of `p` that no root used for longer than the slowest root's period.
 		void deactivate_idle(const ref<prepared_plan>& p, timestamp t);
 		// Under mutex_: forgets the captures of `state` when they were taken for another instance than `instance`.
-		static void reconcile(node_runtime& state, const ref<node_instance>& instance, garbage& trash);
+		static void reconcile(node_runtime& state, const ref<instance_holder>& instance, garbage& trash);
 		// Under mutex_: the inputs of a node that breaks cycles, from what was captured before `t`.
 		value_map captured_inputs(exec_node& n, timestamp t, garbage& trash);
 		// Under mutex_: stores the result of `n` at `t`, captures what breakers need, and wakes the waiters.

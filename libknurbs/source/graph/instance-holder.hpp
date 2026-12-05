@@ -18,7 +18,10 @@ namespace knurbs::graph::detail {
 	// flight excludes every other call, and a deactivate waits for the calls in flight. Each instance has a lifecycle of
 	// its own: one that replaced another instance of its node activates and runs without waiting for the old one to be
 	// deactivated, so the two may overlap briefly.
-	class instance_holder final : public object {
+	//
+	// Deleted on the destruction queue, whichever thread lets go of it last (a plan the frontend kept, for example):
+	// an instance that is still activated then gets deactivate() there, and is released there.
+	class instance_holder final : public thread::deferred_object {
 		public:
 		// What a thread that wants to call process() is told to do next.
 		enum class step : std::uint8_t {
@@ -29,6 +32,7 @@ namespace knurbs::graph::detail {
 
 		// `queue` (the core's destruction queue) is where a retired instance is deactivated.
 		instance_holder(node_id node, ref<node_instance> instance, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept;
+		~instance_holder() override;
 
 		const node_id            node;
 		const ref<node_instance> instance;
@@ -51,7 +55,7 @@ namespace knurbs::graph::detail {
 		void retire() noexcept;
 
 		private:
-		ref<thread::task_queue> queue_;
+		ref<thread::task_queue> retire_queue_; // the destruction queue
 		ref<log::logger>        logger_;
 
 		enum class life_state : std::uint8_t {
@@ -71,6 +75,9 @@ namespace knurbs::graph::detail {
 		bool retire_due() noexcept;
 		// On the destruction queue: deactivates the instance if it is still retired, activated and idle.
 		void run_retire() noexcept;
+		// Calls deactivate() on the instance with no lock held; a throw is logged at level::warning, since the node now
+		// belongs to another instance (or left the plan).
+		void deactivate_retired() noexcept;
 	};
 
 } // namespace knurbs::graph::detail

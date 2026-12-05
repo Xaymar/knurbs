@@ -7,8 +7,17 @@
 namespace knurbs::graph::detail {
 
 	instance_holder::instance_holder(node_id n, ref<node_instance> i, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept
-		: node(n), instance(std::move(i)), queue_(std::move(queue)), logger_(std::move(logger))
+		: deferred_object(queue), node(n), instance(std::move(i)), retire_queue_(std::move(queue)), logger_(std::move(logger))
 	{}
+
+	instance_holder::~instance_holder()
+	{
+		// Nobody else holds it: no call is in flight. Activated and never deactivated (the executor went away, or the
+		// node failed): deactivated now, here on the destruction queue.
+		if (instance && life_ == life_state::active) {
+			deactivate_retired();
+		}
+	}
 
 	instance_holder::step instance_holder::begin()
 	{
@@ -96,9 +105,9 @@ namespace knurbs::graph::detail {
 
 	void instance_holder::retire() noexcept
 	{
-		if (queue_) {
+		if (retire_queue_) {
 			try {
-				queue_->post([self = ref<instance_holder>::retain(this)] { self->run_retire(); });
+				retire_queue_->post([self = ref<instance_holder>::retain(this)] { self->run_retire(); });
 				return;
 			} catch (...) {
 				// The queue is stopped (the core has shut down): here instead.
@@ -118,6 +127,12 @@ namespace knurbs::graph::detail {
 			}
 			life_ = life_state::deactivating;
 		}
+		deactivate_retired();
+		finish_transition(true);
+	}
+
+	void instance_holder::deactivate_retired() noexcept
+	{
 		// A throw cannot disable the node: it belongs to the instance that took this one's place (or it left the plan).
 		try {
 			instance->deactivate();
@@ -130,7 +145,6 @@ namespace knurbs::graph::detail {
 			}
 		} catch (...) {
 		}
-		finish_transition(true);
 	}
 
 } // namespace knurbs::graph::detail
