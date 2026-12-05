@@ -192,10 +192,8 @@ How the modes combine (my call):
   scene editor, and later drivable by control wires for animation. Xaymar
   isn't sure yet how far a movable camera should go (2026-12-05); settings
   cost little and keep the door open.
-- Layers are textured quads in the first version. Building a real 3D scene
-  with other objects in it (meshes, lights) is a later step. The layer list is
-  designed as a list of scene objects with a kind, so new kinds can be added
-  without changing the node or the file format.
+- The scene is a list (a tree, see below) of scene objects with a kind, so
+  new kinds can be added later without changing the node or the file format.
 - **Frustum culling from the start** (users may expect a real 3D scene
   builder, Xaymar, 2026-12-05). Every scene object has bounds. Objects outside
   the camera's view aren't drawn, and a culled layer counts as not visible for
@@ -206,14 +204,17 @@ How the modes combine (my call):
   Groups have their own transforms, and children inherit them. Culling, depth
   sorting and activity work on the tree. Groups are part of the first version,
   because nested transforms are hard to add to a flat list later.
-- **The proposed path to a full 3D scene builder** (open for Xaymar): later
-  object kinds are meshes (loaded by a pipeline node, like images), lights
-  and extra cameras.
+- **The full 3D scene builder is part of the first version** (Xaymar,
+  2026-12-05: everything is needed for the first version, so people never get
+  used to something that is later taken away). Object kinds in the first
+  version: layers, groups, meshes (loaded by a pipeline node, like images),
+  lights and extra cameras.
   Materials are shader graphs whose inputs include the surface attributes, so a
   material uses the same editor, the same requirements and the same cache as a
   filter. A layer is then simply a quad with a built-in material that shows
-  its source. Occlusion culling, shadows and level of detail are out of scope
-  until there is a real need for them.
+  its source. Occlusion culling, shadows and level of detail may be added
+  later. Adding is fine; the rule is only that nothing in the first version is
+  taken away later.
 - Within a 3D group, opaque layers are depth-tested. Layers that blend
   (opacity below 1, alpha, a non-normal blend mode) are drawn after them,
   sorted back to front by depth. Transparent layers that intersect each other
@@ -375,7 +376,7 @@ backend already uses. The cache lives in the local (non-roaming) data folder.
 
 A shader graph doesn't know what it will be given. It states **requirements**
 for what has to be bound, and the compiler satisfies them (Xaymar,
-2026-12-05). How that works (my proposal, open for Xaymar):
+2026-12-05). How that works (my calls):
 
 - **Textures only come in through ports.** A shader graph never loads files
   or reaches into the core. Every texture it reads is an input port, bound
@@ -405,20 +406,28 @@ for what has to be bound, and the compiler satisfies them (Xaymar,
 - **What shader nodes can do with a texture:** sample it filtered at any
   coordinate, load an exact texel, query its size and mip count, gather, and
   read a mip level. Each output is written once per output pixel. Scattered
-  writes, shared memory and atomics are not in the first version, because they
-  can't be generated safely from a node graph. They would come with a code
-  node (see below).
+  writes, shared memory and atomics are not available, because they can't be
+  generated safely from a node graph.
 - **Parameters** (numbers, colours, vectors, toggles) are a uniform block
   generated from the graph's parameter list. Later, control wires drive them.
 
-#### Hand-written shader code
+#### Control flow, and no hand-written shader code
 
-Open for Xaymar: should there be a **code node** that holds hand-written
-shader source (with ports and requirements declared the same way), for things
-a graph can't express (shared memory, scattered writes, complex loops)? It
-would run only on the GPU, against the same bindings, so it can't touch
-anything outside them. But a shared template containing one could hang the GPU
-(an endless loop, for example), and it ties templates to one shader language.
+There is **no code node** for hand-written shader source: too risky, graphs
+only (Xaymar, 2026-12-05). Instead, shader graphs have the control structures
+that hand-written code would be used for (Xaymar, 2026-12-05):
+
+- **if / else:** a branch node with a condition, whose two sub-graphs produce
+  the same outputs.
+- **for:** a loop node with a start, end and step, a loop index, and carried
+  values (like a repeat group, but per pixel inside one shader).
+- **while:** a loop node with a condition on its carried values.
+
+Every loop has an iteration cap (a setting with a hard maximum), and the
+generated code always enforces it, so no graph can loop forever and hang the
+GPU. A `while` without a user-set cap gets the default cap. Loop bounds that
+are known when the plan is compiled let the compiler unroll; other loops stay
+dynamic.
 
 The built-in effects (colour correction, crop, blur, bloom, sharpen and so on)
 ship as templates made of shader graphs and repeat groups wherever that is
@@ -558,12 +567,18 @@ nodes using the table above.
 
 ### Build order
 
-My call: the first implementation plan covers only layer 6 (the graph runtime
-on fake nodes), because the compiler and executor are the riskiest part and
-need no GPU. Each later layer gets its own plan. The first milestone a user
-can try is the graph and scene editors with capture, scene, canvas, encoder
-and output nodes, without shader graphs or templates. Shader graphs, built-in
-effects as templates and the template file come next, then control wires.
+The first release contains everything in this design except control wires
+and Luau, so that nothing users get used to is taken away later (Xaymar,
+2026-12-05). That includes shader graphs with control flow, templates, and the
+full 3D scene builder.
+
+My call for the internal order: the first implementation plan covers only
+layer 6 (the graph runtime on fake nodes), because the compiler and executor
+are the riskiest part and need no GPU. Each later layer gets its own plan.
+Internal milestones (not releases): graph and scene editors with capture,
+scene, canvas, encoder and output nodes; then shader graphs and templates;
+then the 3D object kinds and materials. Control wires and the Luau plugin
+follow after v1.
 
 ### Testing
 
@@ -600,6 +615,10 @@ effects as templates and the template file come next, then control wires.
 - Knurbs is a 3D engine rendering at arbitrary frame rates, with proper scene
   trees and a node graph on top (2026-12-05).
 - Scripting uses Luau, shipped after v1 as a bundled plugin (2026-12-05).
+- No hand-written shader code node; shader graphs get if, for and while
+  instead (2026-12-05).
+- The full 3D scene builder (meshes, lights, cameras, materials) is in the
+  first version; nothing shipped is taken away later (2026-12-05).
 - The scene node is a real 3D scene with perspective, orthographic and planar
   (2D painter's order) layers; the 3D modes have an optional ignore-depth
   setting; blending must work properly (2026-12-05).
@@ -626,6 +645,8 @@ effects as templates and the template file come next, then control wires.
   evenly get their own evaluations rather than judder.
 - Plugin audio nodes run one block ahead on the job pool, not on the real-time
   thread.
+- Iteration caps on every shader loop, enforced in generated code.
+- Materials are shader graphs; a layer is a quad with a built-in material.
 - How planar and 3D layers combine (3D groups in list order), the default
   camera, and back-to-front sorting of transparent 3D layers.
 - Scenes composite in linear light at 16-bit float with premultiplied alpha,
@@ -643,7 +664,8 @@ effects as templates and the template file come next, then control wires.
 ## Risks
 
 - **Scope.** This turns layers 6 to 8 into a graph runtime and adds a shader
-  compiler and two editors. Layer 6 can be built and tested on fake nodes
+  compiler, a 3D scene renderer and two editors, all needed for the first
+  release. Layer 6 can be built and tested on fake nodes
   before any GPU work, so the riskiest part (the compiler and executor) is
   proven early.
 - **Out-of-process chains.** Each plugin node costs a round trip per tick, so
