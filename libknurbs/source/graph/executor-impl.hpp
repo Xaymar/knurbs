@@ -220,7 +220,7 @@ namespace knurbs::graph::detail {
 		std::mutex    plan_lock_;
 		std::uint64_t plan_seq_ = 0; // of the last prepared plan; guarded by plan_lock_
 
-		// The worker pool. pool_lock_ guards queue_, tasks_, stopping_ and the recompile counters only.
+		// The worker pool. pool_lock_ guards queue_, tasks_, stopping_, workers_ and the recompile counters only.
 		std::mutex                           pool_lock_;
 		std::condition_variable              pool_wake_;
 		std::deque<std::shared_ptr<level_job>> queue_;
@@ -228,7 +228,6 @@ namespace knurbs::graph::detail {
 		std::uint32_t                        recompile_pending_   = 0; // stale plans not yet reported
 		bool                                 recompile_scheduled_ = false; // a task in tasks_ (or running) reports them
 		bool                                 stopping_ = false;
-		std::mutex                           stop_lock_; // serialises joining
 		std::uint32_t                        worker_count_ = 0;
 		std::vector<std::jthread>            workers_;
 		std::vector<std::thread::id>         worker_ids_;          // written once, in the constructor

@@ -18,14 +18,14 @@ Order, outermost first. A lock may only be taken while holding locks of an earli
 
 | Level | Lock | Guards | Taken while holding |
 | ----- | ---- | ------ | ------------------- |
-| 0 | `stop_lock_` | serialises joining the workers in `stop()` | nothing; `pool_lock_` briefly inside it |
 | 1 | `plan_lock_` | `set_plan` serialisation, `plan_seq_`; held across `prepare()` | `mutex_`, `node_runtime::lock`, `instance_holder::lock_` |
 | 2 | `mutex_` (executor) | `current_`, `states_`, every node's `cache` and `captures` and `done` waits, `captured_for` | `node_runtime::lock` (`set_plan`, `timings`), `instance_holder::lock_` (`set_plan`) |
 | 3 | `node_runtime::lock` | counters and timings, `failed`/`failure`, settings and result generations, `users`, `last_active` | `instance_holder::lock_` (`claim_idle`) |
 | 4 | `instance_holder::lock_` | the lifecycle state, `in_flight_`, the applied settings, retirement | nothing |
 
 Leaf locks (nothing else is taken while they are held, and they are never held together with one another):
-`pool_lock_` (worker queue, tasks, `stopping_`, recompile counters, worker bookkeeping), `level_job::lock` (completion
+`pool_lock_` (worker queue, tasks, `stopping_`, recompile counters, worker bookkeeping, and `workers_`: `stop()` takes
+the workers out under it and joins them with no lock held, so it needs no lock of its own), `level_job::lock` (completion
 count and error of one level), `instance_store_impl::mutex_` (`entries_`), and the core task queue's own lock.
 
 Details:

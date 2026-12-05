@@ -123,7 +123,8 @@ namespace knurbs::graph {
 		// Joins the workers; ticks that are running finish on their calling threads. Idempotent; also called by the last
 		// release. Later ticks run on the calling thread alone. Called on a worker (from recompile_needed, or from plugin
 		// code a worker runs), it does not join that worker, which leaves once it is back from the call; when the last
-		// release happens there, that worker deletes the executor then.
+		// release happens there, that worker deletes the executor then. While another stop() joins the workers, a call
+		// returns at once (without waiting for them): so a worker's stop() never waits for the stop() that joins it.
 		void stop() noexcept;
 
 		struct node_timing {

@@ -494,6 +494,67 @@ static void test_stop_releases_queued_jobs_outside_locks(void**)
 	}
 }
 
+// stop() on a worker (from recompile_needed) while another thread is in stop(), joining that worker: neither waits
+// for the other.
+static void test_stop_on_worker_during_stop(void**)
+{
+	auto c     = core::create(core::options{"config", "cache"});
+	auto store = instance_store::create();
+	register_fakes(*c);
+	auto type = knurbs::make<hook>();
+	c->registry().add(type);
+	auto g = graph::create(c, fakes_detail::pipeline_id);
+
+	struct shared {
+		std::atomic<bool>       entered{false};
+		std::atomic<bool>       stopping{false};
+		knurbs::weak<executor>  exec;
+	};
+	auto              state = std::make_shared<shared>();
+	executor::options o;
+	o.workers          = 2;
+	o.recompile_needed = [state] {
+		state->entered.store(true);
+		while (!state->stopping.load()) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		// The other thread is in stop() by now.
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		if (auto e = state->exec.lock()) {
+			e->stop();
+		}
+	};
+	auto exec   = executor::create(c, store, std::move(o));
+	state->exec = knurbs::weak<executor>(exec);
+
+	auto src = g->add_node(source_id, data::create());
+	auto h   = g->add_node(hook_id, data::create());
+	auto snk = g->add_node(sink_id, data::create());
+	g->connect({src, "out"}, {h, "in"});
+	g->connect({h, "out"}, {snk, "in"});
+	exec->set_plan(compile(*g->snapshot(), c->registry(), *store));
+	exec->tick(snk, at(60, 0)); // reports a format change: recompile_needed runs on a worker
+	auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!state->entered.load() && std::chrono::steady_clock::now() < limit) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	assert_true(state->entered.load());
+
+	auto stopped = std::make_shared<std::atomic<bool>>(false);
+	std::thread([exec, stopped, state] {
+		state->stopping.store(true);
+		exec->stop();
+		stopped->store(true);
+	}).detach();
+	limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!stopped->load() && std::chrono::steady_clock::now() < limit) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	if (!stopped->load()) {
+		fail_msg("stop() and a worker's stop() waited for each other");
+	}
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -504,6 +565,7 @@ int main()
 		cmocka_unit_test(test_tick_after_stop_runs_serially),
 		cmocka_unit_test(test_worker_spawn_failure_throws),
 		cmocka_unit_test(test_stop_releases_queued_jobs_outside_locks),
+		cmocka_unit_test(test_stop_on_worker_during_stop),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

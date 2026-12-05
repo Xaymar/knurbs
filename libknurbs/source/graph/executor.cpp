@@ -930,7 +930,9 @@ namespace knurbs::graph {
 			// to a plan, whose instances (plugin code) are then released here.
 			std::deque<std::shared_ptr<level_job>>         jobs;
 			std::deque<knurbs::move_only_function<void()>> tasks;
-			std::lock_guard                                serial(stop_lock_);
+			// The first stop() takes the workers over and joins them with no lock held, so a stop() meanwhile (on a
+			// worker that the first one is joining, for example) finds none left and returns at once.
+			std::vector<std::jthread> joining;
 			{
 				std::lock_guard guard(pool_lock_);
 				stopping_ = true;
@@ -939,19 +941,19 @@ namespace knurbs::graph {
 				tasks.swap(tasks_);
 				recompile_pending_   = 0;
 				recompile_scheduled_ = false;
+				joining.swap(workers_);
 			}
 			pool_wake_.notify_all();
 			// Ticks that are running finish on their own threads; the workers are joined here, except the one this is
 			// called on (from a callback or a destructor it runs): it leaves its loop once it is back there.
 			const auto self = std::this_thread::get_id();
-			for (auto& w : workers_) {
+			for (auto& w : joining) {
 				if (w.get_id() == self) {
 					w.detach();
 				} else if (w.joinable()) {
 					w.join();
 				}
 			}
-			workers_.clear();
 		}
 
 		std::vector<executor::node_timing> executor_impl::timings() const
