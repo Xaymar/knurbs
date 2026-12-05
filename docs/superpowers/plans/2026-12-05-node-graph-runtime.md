@@ -149,6 +149,7 @@ else (model, type checking, cycles, file format) is shared.
     - `virtual std::string_view category() const noexcept = 0;` (menus only)
     - `virtual port_set ports(const data& settings) const = 0;`
     - `virtual node_flags flags() const noexcept { return node_flags::none; }`
+    - `virtual cost_hint cost(const data& settings) const { return {}; }` with `struct cost_hint { bool expensive = false; std::string reason; };` (shown as ⚠️ in the editor, Xaymar 2026-12-05; upload, download and CPU conversions return `expensive`)
     - `virtual std::optional<rate> clock_rate(const data& settings) const { return std::nullopt; }` (only for `clock_root`)
     - `virtual ref<node_instance> create(const data& settings) const = 0;`
     - `virtual void migrate(data& settings, std::uint32_t from_version) const {}`
@@ -167,6 +168,7 @@ else (model, type checking, cycles, file format) is shared.
 - [ ] **Step 1: Write the failing tests** in `test_graph_node.cpp`:
   - `test_node_type_registers_as_node`: a `fake_add` registered in `core::registry()` is listed under `type_kind::node`.
   - `test_default_active_inputs_empty`.
+  - `test_default_cost_not_expensive`: a fake without an override returns `expensive == false` and an empty reason.
   - `test_fake_num_add_ports`: `ports()` of `fake_num_add` has one variadic group `operands` with `min == 2` and a result typed by variable `t`.
 - [ ] **Step 2: Run** `ctest -R test_graph_node`. Expected: FAIL (missing header).
 - [ ] **Step 3: Implement** `node.hpp`/`node.cpp` and `graph-fakes.hpp`.
@@ -366,6 +368,7 @@ inserts convert nodes as ordinary nodes.
     - `void tick(node_id root, timestamp t);` runs root's schedule for time `t` on the calling thread plus workers, and returns when the root (and its deferred section) has run. Callable from several threads at once for different roots.
     - `value result(const endpoint& output, timestamp t) const;` (for tests and display sinks: the cached value, or the fallback value if absent)
     - `void stop() noexcept;` (joins workers; also on last release)
+    - `struct node_timing { node_id node; std::uint64_t runs; std::int64_t last_ns; std::int64_t average_ns; std::int64_t max_ns; };` and `std::vector<node_timing> timings() const;` (`process` wall time per node, measured by the dispatch helper; `average_ns` is an exponential moving average with weight 1/16; the editor uses it to mark slow nodes)
   - Results are cached per node for its last `history` timestamps. A node already evaluated for `t` (by any root) is not evaluated again; a concurrent request for the same `(node, t)` waits for the one in progress (a per-entry state: `pending`, `running`, `done`).
   - Previous-frame: the executor stores, after each evaluation of the previous-frame node's input producer, that value; the previous-frame node's output at time `t` is the stored value from the producer's latest evaluation before `t`. The first tick and the first tick after its instance is recreated give the fallback value.
   - `dispatch.hpp`: `template<class F> auto dispatch(node_record_ref, F&& f)` used for every call into a node (catches, holds a ref, records disable; Task 10 fills in the disable path).
@@ -377,6 +380,7 @@ inserts convert nodes as ordinary nodes.
   - `test_uneven_rates_get_own_runs`: 60 and 50 fps: over one second the source ran once per distinct timestamp in the union of both tick sets (110 − shared ones; compute the expected count in the test).
   - `test_concurrent_roots_same_time`: two threads tick two roots at the same `t` 1000 times with increasing `t`; the shared source's count equals the number of distinct `t`.
   - `test_previous_frame_feedback`: add(+1) fed by mix(source, previous-frame(add)): sink sees 1, 2, 3, … over ticks (fallback counted as 0).
+  - `test_timings`: a `fake_wait` released after ~5 ms reports `runs == 1` and `last_ns >= 5'000'000`; a node that never ran isn't listed.
   - `test_result_history`: `result(out, t)` works for the last 4 timestamps and gives the fallback for an older one.
 - [ ] **Step 2: Run** `ctest -R test_graph_executor`. Expected: FAIL.
 - [ ] **Step 3: Implement.** No lock is held while `process` runs.

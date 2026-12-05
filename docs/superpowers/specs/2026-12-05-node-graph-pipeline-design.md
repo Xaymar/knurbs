@@ -180,6 +180,11 @@ Knurbs isn't fast:
 - Nodes that don't care where their video lives (a switch, a muxer, a
   pass-through) type their ports with a type variable constrained to the
   class `video`, which holds both types.
+- **Expensive nodes are marked** (Xaymar, 2026-12-05), with a ⚠️ in the graph
+  editor, the way After Effects marks slow effects. Node types declare a cost
+  hint (upload, download, CPU format conversion, CPU-side processing) with a
+  short reason, and the executor measures each node's time per tick, so the
+  editor can also mark nodes that turn out slow on the user's machine.
 - Adding a source to a scene in one step goes through the same insertion,
   so the simple path stays simple and still shows what happens.
 - **Explicit doesn't mean slower.** When a GPU convert node feeds a GPU node
