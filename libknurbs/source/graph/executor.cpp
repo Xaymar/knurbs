@@ -417,13 +417,15 @@ namespace knurbs::graph {
 			if (!p) {
 				throw error::invalid_argument("executor: null plan");
 			}
-			// One set_plan at a time, so that the plan swapped in last is also the one whose instances are current. No
-			// plugin code runs under these locks.
-			std::lock_guard                 serial(plan_lock_);
-			ref<prepared_plan>              fresh = prepare(p);
+			// One swap at a time, so that the plan swapped in last is also the one whose instances are current. No
+			// plugin code runs under these locks: retiring (which runs deactivate() here once the destruction queue is
+			// stopped) comes after them.
+			ref<prepared_plan>              fresh;
 			ref<prepared_plan>              old;
-			std::vector<ref<node_instance>> dropped; // released after the lock; the plans still hold them
+			std::vector<ref<node_instance>> dropped; // released after the locks; the plans still hold them
 			{
+				std::lock_guard serial(plan_lock_);
+				fresh = prepare(p);
 				std::lock_guard lock(mutex_);
 				old = std::exchange(current_, fresh);
 				for (auto& [id, n] : fresh->nodes) {

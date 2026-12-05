@@ -3,6 +3,7 @@
 #include <chrono>
 #include <latch>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -43,6 +44,7 @@ namespace {
 		std::atomic<int>                deactivated{0};
 		std::atomic<int>                destroyed{0};
 		std::atomic<int>                destroyed_on_queue{0};
+		std::function<void()>           on_deactivate; // set before the instances run
 	};
 
 	// A source (payload 1) whose instances record deactivate() and where they were destroyed.
@@ -66,6 +68,9 @@ namespace {
 			void deactivate() override
 			{
 				++life_->deactivated;
+				if (life_->on_deactivate) {
+					life_->on_deactivate();
+				}
 			}
 			value_map process(process_context&) override
 			{
@@ -694,6 +699,46 @@ static void test_stop_on_worker(void**)
 	f.exec = {};
 }
 
+// Once the core's destruction queue is stopped, set_plan retires instances on the calling thread, but not while it holds
+// its own lock: the deactivate() it calls may set a plan from another thread.
+static void test_retire_inline_outside_plan_lock(void**)
+{
+	fixture f;
+	auto    src  = f.node(source_id);
+	auto    snk  = f.sink();
+	auto    gone = f.node(tracked_id);
+	auto    snk2 = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.g->connect({gone, "out"}, {snk2, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	f.exec->tick(snk2, at(0));
+
+	f.g->remove_node(snk2);
+	f.g->remove_node(gone);
+	auto next = compile(*f.g->snapshot(), f.c->registry(), *f.store);
+
+	auto&             life = *f.type<tracked>(tracked_id).life;
+	std::atomic<bool> other_done{false};
+	std::atomic<bool> other_in_time{false};
+	std::thread       other;
+	life.on_deactivate = [&] {
+		other = std::thread([&] {
+			f.exec->set_plan(next);
+			other_done = true;
+		});
+		other_in_time = wait_for([&] { return other_done.load(); }, std::chrono::milliseconds(2000));
+	};
+	f.c->destruction_queue()->stop();
+	f.exec->set_plan(next);
+	if (other.joinable()) {
+		other.join();
+	}
+	assert_int_equal(life.deactivated.load(), 1);
+	assert_true(other_in_time.load());
+	f.exec->tick(snk, at(1));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -711,6 +756,7 @@ int main()
 		cmocka_unit_test(test_concurrent_set_plan),
 		cmocka_unit_test(test_last_release_on_worker),
 		cmocka_unit_test(test_stop_on_worker),
+		cmocka_unit_test(test_retire_inline_outside_plan_lock),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

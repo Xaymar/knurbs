@@ -98,7 +98,7 @@ namespace knurbs::graph {
 		// left, or got a new instance) are retired on the core's destruction queue: a task there waits for their
 		// processes in flight, calls deactivate() on those that are activated, and releases them. Plans are deleted on
 		// the destruction queue too, so an instance is never released on a ticking thread. Once the core has shut down
-		// (its queue is stopped) the retiring runs on the calling thread instead.
+		// (its queue is stopped) the retiring runs on the calling thread instead, after set_plan has let go of its locks.
 		void set_plan(ref<plan> p);
 
 		// Runs root's schedule for time `t`, including its deferred section, and returns when it has run. Throws
