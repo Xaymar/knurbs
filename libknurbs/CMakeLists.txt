@@ -69,6 +69,8 @@ target_sources(
     source/graph/instance-store.hpp
     source/graph/node.cpp
     source/graph/plan-impl.hpp
+    source/graph/subgraph.cpp
+    source/graph/subgraph.hpp
     source/graph/types.cpp
     source/graph/typing.cpp
     source/graph/typing.hpp

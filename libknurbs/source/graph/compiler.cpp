@@ -12,6 +12,7 @@
 #include "knurbs/error.hpp"
 #include "instance-store.hpp"
 #include "plan-impl.hpp"
+#include "subgraph.hpp"
 
 namespace knurbs::graph {
 
@@ -165,9 +166,11 @@ namespace knurbs::graph {
 
 	} // namespace
 
-	ref<plan> compile(const snapshot& snap, const registry& types, instance_store& store, const compile_options&)
+	ref<plan> compile(const snapshot& source, const registry& types, instance_store& store, const compile_options& options)
 	{
-		auto& instances = static_cast<detail::instance_store_impl&>(store);
+		ref<snapshot>   expanded  = detail::expand_subgraphs(source, types, options);
+		const snapshot& snap      = expanded ? *expanded : source;
+		auto&           instances = static_cast<detail::instance_store_impl&>(store);
 		auto& nodes     = snap.nodes();
 
 		std::vector<node_info>             info(nodes.size());
