@@ -77,6 +77,14 @@ namespace knurbs::graph::detail {
 	// The snapshot of `parts`, with the domain and revision of `like`.
 	ref<snapshot> make_snapshot(const snapshot& like, graph_parts parts);
 
+	// Where the nodes and pins of an expanded snapshot came from in the snapshot that was expanded (the graph the user
+	// edits). Only what replaced something of that snapshot is listed; nested expansions are followed through.
+	struct expansion_origins {
+		std::map<node_id, node_id> nodes;   // a node of the expansion -> the node of the snapshot it was expanded from
+		std::map<pin_id, pin_id>   outputs; // an output pin of the snapshot -> the pin that replaces it
+		std::map<pin_id, pin_id>   inputs;  // a pin that replaces an input pin of the snapshot -> that input pin
+	};
+
 	// Unrolls every repeat node of `snap` (see the node type `com.xaymar.knurbs.graph.repeat`) into copies of its
 	// subgraph, and replaces every template node (see template_node_type_id) that `options.templates` can resolve with
 	// the inside of its template, until neither is left (a template may hold repeat groups, and a repeat group's
@@ -87,7 +95,8 @@ namespace knurbs::graph::detail {
 	// "template <id>: ..."): a repeat node with malformed settings or a count outside 1 to `options.max_repeat_count`,
 	// a template that is malformed, of another domain, contains itself (the message lists the template IDs of the
 	// cycle) or has a parameter of the wrong type, and an expansion past `options.max_steps` nodes or
-	// `options.max_expanded_bytes`.
-	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed);
+	// `options.max_expanded_bytes`. `origins` gets where the expansion's nodes and pins came from.
+	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed,
+		expansion_origins& origins);
 
 } // namespace knurbs::graph::detail

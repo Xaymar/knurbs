@@ -925,7 +925,9 @@ namespace knurbs::graph {
 			if (!current_) {
 				return {};
 			}
-			auto n = current_->nodes.find(output.node);
+			// An output of an expanded template or repeat node is the inner output that replaced it.
+			endpoint inner = static_cast<const plan_impl&>(*current_->source).inner_output(output);
+			auto     n     = current_->nodes.find(inner.node);
 			if (n == current_->nodes.end()) {
 				return {};
 			}
@@ -934,7 +936,7 @@ namespace knurbs::graph {
 			if (it == cache.end() || it->state != entry_state::done) {
 				return {};
 			}
-			auto o = it->outputs.find(output.port);
+			auto o = it->outputs.find(inner.port);
 			return o != it->outputs.end() ? o->second : value{};
 		}
 
@@ -995,14 +997,22 @@ namespace knurbs::graph {
 			if (!p) {
 				return result;
 			}
-			// What the plan disabled (a throw while it was compiled included), then the nodes that threw while running.
+			// What the plan disabled (a throw while it was compiled included), then the nodes that threw while running;
+			// a node inside a template or repeat group on the node it was expanded from, as the plan reports it.
 			result = p->source->disabled();
+			diagnostics_builder failed(static_cast<const plan_impl&>(*p->source).origins);
 			for (auto& [id, n] : p->nodes) {
-				std::lock_guard guard(n->state->lock);
-				if (n->state->failed) {
-					result.push_back({id, n->state->failure});
+				std::string failure;
+				{
+					std::lock_guard guard(n->state->lock);
+					if (!n->state->failed) {
+						continue;
+					}
+					failure = n->state->failure;
 				}
+				failed.add(id, n->type_id, failure);
 			}
+			std::ranges::move(std::move(failed).finish(), std::back_inserter(result));
 			return result;
 		}
 

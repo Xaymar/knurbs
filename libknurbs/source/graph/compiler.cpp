@@ -185,7 +185,8 @@ namespace knurbs::graph {
 	ref<plan> compile(const snapshot& source, const registry& types, instance_store& store, const compile_options& options)
 	{
 		std::map<node_id, std::string> expansion_failures; // nodes that stay unexpanded, with the reason
-		ref<snapshot>   expanded  = detail::expand_subgraphs(source, types, options, expansion_failures);
+		detail::expansion_origins      origins;
+		ref<snapshot>   expanded  = detail::expand_subgraphs(source, types, options, expansion_failures, origins);
 		const snapshot& snap      = expanded ? *expanded : source;
 		auto&           instances = static_cast<detail::instance_store_impl&>(store);
 		auto& nodes     = snap.nodes();
@@ -553,9 +554,22 @@ namespace knurbs::graph {
 		auto result      = make<detail::plan_impl>();
 		result->revision = snap.revision();
 		result->snap     = ref<snapshot>::retain(const_cast<snapshot*>(&snap));
+		result->source   = ref<snapshot>::retain(const_cast<snapshot*>(&source));
+		// What the plan reports is about the graph the user edits: a node inside a template or repeat group reports on
+		// the node it was expanded from, and the outputs of that node resolve to the inner outputs that replaced them.
+		for (auto& rec : source.nodes()) {
+			for (auto& p : rec.pins) {
+				if (auto by = origins.outputs.find(p.id); p.output && by != origins.outputs.end()) {
+					if (auto inner = snap.endpoint_of(by->second)) {
+						result->expanded_outputs.insert_or_assign({rec.id, p.key}, *inner);
+					}
+				}
+			}
+		}
+		detail::diagnostics_builder disabled(origins);
 		for (std::size_t i = 0; i < nodes.size(); ++i) {
 			if (!info[i].reason.empty()) {
-				result->disabled.push_back({nodes[i].id, info[i].reason});
+				disabled.add(nodes[i].id, nodes[i].type_id, info[i].reason);
 				continue;
 			}
 			result->instances.emplace(nodes[i].id, holders[i]);
@@ -577,7 +591,28 @@ namespace knurbs::graph {
 			auto f = result->formats.find({from->node, from->port});
 			result->wire_list.push_back({*from, *to, f != result->formats.end() ? f->second : ref<format>()});
 		}
-		result->mismatch_list = std::move(mismatches);
+		result->disabled = std::move(disabled).finish();
+		// A mismatch on an input that replaced an input of an expanded node is that node's (once per input), so that
+		// insert_conversions puts the convert node on the user's wire. One between two inner nodes is not the graph's to
+		// fix: the expanded node reports it (see disabled).
+		std::set<pin_id> mapped_inputs;
+		for (auto& m : mismatches) {
+			auto& consumer = info[index_of.at(m.input.node)];
+			auto  in       = std::ranges::find(consumer.inputs, m.input.port, &input_info::key);
+			if (in != consumer.inputs.end()) {
+				if (auto outer = origins.inputs.find(in->pin); outer != origins.inputs.end()) {
+					auto e = source.endpoint_of(outer->second);
+					if (e && mapped_inputs.insert(outer->second).second) {
+						result->mismatch_list.push_back({*e, m.offered, m.wanted});
+					}
+					continue;
+				}
+			}
+			if (!origins.nodes.contains(m.input.node)) {
+				result->mismatch_list.push_back(std::move(m));
+			}
+		}
+		result->origins = std::move(origins);
 		for (auto n : order_of()) {
 			result->order.push_back(nodes[n].id);
 		}
@@ -729,8 +764,10 @@ namespace knurbs::graph {
 
 	ref<format> plan::output_format(const endpoint& e) const
 	{
-		auto& formats = static_cast<const detail::plan_impl*>(this)->formats;
-		auto  it      = formats.find({e.node, e.port});
+		auto& impl    = *static_cast<const detail::plan_impl*>(this);
+		auto  inner   = impl.inner_output(e);
+		auto  it      = impl.formats.find({inner.node, inner.port});
+		auto& formats = impl.formats;
 		return it != formats.end() ? it->second : ref<format>();
 	}
 

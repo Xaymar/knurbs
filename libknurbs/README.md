@@ -77,6 +77,10 @@ graph; the model itself knows nothing about video or audio.
   references it by ID, version and signature; the compiler uses the newest version with the saved signature, else
   exactly the saved version, else disables the node with "missing template <id> <version>" and keeps its wires.
   `template_library` holds the known templates.
+- **Expanded nodes in reports**: the plan runs the inner nodes of templates and repeat groups, but reports on the
+  graph's own nodes: an inner node's diagnostic (`plan::disabled()`, `executor::disabled()`) names the node it was
+  expanded from, a mismatch at an inner input that an outer input feeds is that outer input's (so the convert node
+  goes on the graph's wire), and `plan::output_format()` and `executor::result()` take an expanded node's outputs.
 - **Graph files** (`to_data`/`from_data`): JSON with sorted keys, every ID kept. A node whose type is not registered,
   is newer than the registered one or fails to migrate loads as a **missing node**: it keeps its type ID, version,
   settings, slots, pins and wires, is disabled when compiled, and is written back as loaded.

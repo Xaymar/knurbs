@@ -460,7 +460,8 @@ namespace knurbs::graph::detail {
 		return result;
 	}
 
-	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed)
+	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options, std::map<node_id, std::string>& failed,
+		expansion_origins& origins)
 	{
 		auto is_repeat   = [](const node_record& n) { return !n.missing && n.type_id == repeat_type_id; };
 		auto is_template = [](const node_record& n) { return !n.missing && n.type_id == template_node_type_id; };
@@ -476,6 +477,13 @@ namespace knurbs::graph::detail {
 		std::set<node_id>                           unresolved; // templates that are not in the library
 		bool                                        changed = false;
 		std::size_t                                 bytes   = 0; // see compile_options::max_expanded_bytes
+		std::set<pin_id>                            own_pins;    // the pins of `snap`
+		std::map<pin_id, pin_id>                    replaced_by; // a pin that replaces an output pin of `snap` -> that pin
+		for (auto& n : snap.nodes()) {
+			for (auto& p : n.pins) {
+				own_pins.insert(p.id);
+			}
+		}
 		for (;;) {
 			auto it = std::ranges::find_if(g.nodes, [&](const node_record& n) {
 				return !failed.contains(n.id) && (is_repeat(n) || (is_template(n) && !unresolved.contains(n.id)));
@@ -519,6 +527,39 @@ namespace knurbs::graph::detail {
 			}
 			for (auto& n : e.nodes) {
 				inside[n.id] = chain;
+			}
+			// Where it came from: the node of `snap` (this one, or the one it was expanded from), and the pins of `snap`
+			// that its pins replace.
+			auto    from_node = origins.nodes.find(node.id);
+			node_id from      = from_node != origins.nodes.end() ? from_node->second : node.id;
+			if (from_node != origins.nodes.end()) {
+				origins.nodes.erase(from_node);
+			}
+			for (auto& n : e.nodes) {
+				origins.nodes.insert_or_assign(n.id, from);
+			}
+			for (auto& [pin, by] : e.outputs) {
+				pin_id original = pin;
+				if (auto r = replaced_by.find(pin); r != replaced_by.end()) {
+					original = r->second;
+					replaced_by.erase(r);
+				} else if (!own_pins.contains(pin)) {
+					continue;
+				}
+				origins.outputs.insert_or_assign(original, by);
+				replaced_by.insert_or_assign(by, original);
+			}
+			for (auto& [pin, by] : e.inputs) {
+				pin_id original = pin;
+				if (auto r = origins.inputs.find(pin); r != origins.inputs.end()) {
+					original = r->second;
+					origins.inputs.erase(r);
+				} else if (!own_pins.contains(pin)) {
+					continue;
+				}
+				for (auto& b : by) {
+					origins.inputs.insert_or_assign(b, original);
+				}
 			}
 			bytes += e.bytes;
 			inline_expansion(g, index, std::move(e));

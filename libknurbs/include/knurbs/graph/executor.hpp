@@ -123,7 +123,9 @@ namespace knurbs::graph {
 		// error::invalid_argument when no plan is set or `root` is not a root of the current plan.
 		void tick(node_id root, timestamp t);
 
-		// The value of `output` at time `t`: the cached result, or the fallback value when there is none.
+		// The value of `output` at time `t`: the cached result, or the fallback value when there is none. An output of a
+		// template or repeat node of the graph is the inner output that replaced it (a repeat node's carried output: the
+		// one of its last iteration).
 		value result(const endpoint& output, timestamp t) const;
 
 		// Joins the workers; ticks that are running finish on their calling threads. Idempotent; also called by the last
@@ -148,7 +150,8 @@ namespace knurbs::graph {
 		// The nodes that do not run, with the reason: those the plan disabled (plan::disabled(), including a throw from
 		// create(), wanted_format() or output_formats() while compiling) and those that threw while running (update,
 		// process, activate, active_inputs, deactivate). A node that threw is re-enabled by a plan in which its settings
-		// differ from the plan it failed under; its instance then activates again before it runs.
+		// differ from the plan it failed under; its instance then activates again before it runs. A node inside a
+		// template or repeat group is reported on the node of the graph it was expanded from, as plan::disabled() does.
 		std::vector<diagnostic> disabled() const;
 	};
 

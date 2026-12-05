@@ -7,6 +7,7 @@
 #include "knurbs/data.hpp"
 #include "knurbs/error.hpp"
 #include "knurbs/graph/compiler.hpp"
+#include "knurbs/graph/executor.hpp"
 #include "knurbs/graph/graph.hpp"
 #include "knurbs/uuid.hpp"
 
@@ -297,7 +298,8 @@ static void test_repeat_count_limits(void**)
 		options.max_steps        = 3;
 		assert_string_equal(diag_of(*f.compile_now(options), rep).c_str(), "repeat: expands to 4 nodes, more than 3");
 		options.max_steps = 4;
-		assert_true(diag_of(*f.compile_now(options), rep).empty());
+		// Expanded: what it reports now comes from its inner nodes (their input is not wired).
+		assert_true(diag_of(*f.compile_now(options), rep).starts_with("inner node "));
 	}
 }
 
@@ -313,9 +315,10 @@ static void test_repeat_nested_steps_multiply(void**)
 	outer.graph = graph_data({inner, beside});
 	auto too_many = f.node(repeat_id, outer.settings());
 	auto p        = f.compile_now();
-	// The outer group expands (128 nodes); each inner one then finds the limit reached at some point, and stays.
+	// The outer group expands (128 nodes); each inner one then finds the limit reached at some point, and stays. The
+	// outer node reports it.
 	assert_false(contains(p->order(), too_many));
-	assert_true(std::ranges::any_of(p->disabled(), [](const diagnostic& d) { return d.message.starts_with("repeat: expands to "); }));
+	assert_true(std::ranges::any_of(p->disabled(), [&](const diagnostic& d) { return d.node == too_many && d.message.contains("repeat: expands to "); }));
 
 	// Without the extra nodes it is exactly 4096.
 	fixture    g;
@@ -409,6 +412,31 @@ static void test_repeat_nested_keys_and_chain(void**)
 	}
 }
 
+// result() and output_format() take a repeat node's carried output: the one of its last iteration.
+static void test_repeat_carried_output_result(void**)
+{
+	fixture f;
+	auto    one = data::create();
+	one->set_int("add", 1);
+	auto    add = pass_node(add_id, one);
+	node_id src, sink;
+	auto    rep  = chain_in_graph(f, carried_chain(add, 3), src, sink);
+	auto    p    = f.compile_now();
+	auto    exec = executor::create(f.c, f.store, {});
+	assert_non_null(p->output_format({rep, "v"}).get());
+	exec->set_plan(p);
+	auto payload = [](const value& v) {
+		auto* p = dynamic_cast<fake_payload*>(v.payload.get());
+		return p ? p->value : -1;
+	};
+	for (int t = 0; t < 3; ++t) {
+		exec->tick(sink, t);
+		// The source counts its runs from 1.
+		assert_int_equal(payload(exec->result({rep, "v"}, t)), t + 1 + 3);
+	}
+	exec->stop();
+}
+
 static void test_repeat_malformed_settings(void**)
 {
 	fixture f;
@@ -468,6 +496,7 @@ int main()
 		cmocka_unit_test(test_repeat_settings_keys),
 		cmocka_unit_test(test_repeat_nested_keys_and_chain),
 		cmocka_unit_test(test_repeat_malformed_settings),
+		cmocka_unit_test(test_repeat_carried_output_result),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

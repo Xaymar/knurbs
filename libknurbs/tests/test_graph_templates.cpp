@@ -127,6 +127,29 @@ namespace {
 		});
 	}
 
+	// in -> one node of `type` with `settings` -> out.
+	ref<data> single(fixture& f, const std::string& id, const char* type, const ref<data>& settings)
+	{
+		return f.make_file(id, 1, [&](graph& g, template_header& h) {
+			auto n    = g.add_node(type, settings);
+			h.inputs  = {port_of("in", g.pin({n, "in"}))};
+			h.outputs = {port_of("out", g.pin({n, "out"}))};
+		});
+	}
+
+	// The fake payload of `v`; -1 when there is none.
+	int payload(const value& v)
+	{
+		auto* p = dynamic_cast<fake_payload*>(v.payload.get());
+		return p ? p->value : -1;
+	}
+
+	const diagnostic* diag_of(const std::vector<diagnostic>& list, node_id n)
+	{
+		auto it = std::ranges::find(list, n, &diagnostic::node);
+		return it != list.end() ? &*it : nullptr;
+	}
+
 } // namespace
 
 static void test_signature(void**)
@@ -528,6 +551,94 @@ static void test_export_follows_repeat_and_skips_missing(void**)
 	assert_true(ids_of(*collection) == std::vector<std::string>({"com.example.inner"}));
 }
 
+// A format mismatch at the input of a template node is reported on the template node's input, so that
+// insert_conversions puts the convert node on the graph's own wire.
+static void test_template_input_conversion(void**)
+{
+	fixture f;
+	pipeline_domain(*f.c)->set_converter("video-cpu", knurbs::make<fake_converter>());
+	auto s = data::create();
+	s->set_string("wants", "hdr");
+	auto file = single(f, "com.example.wants-hdr", add_id, s);
+	f.lib->add(file);
+	node_id src, snk;
+	auto    tpl = f.between(template_node_settings(*file), src, snk);
+
+	auto p = f.compile_now();
+	assert_int_equal(p->mismatches().size(), 1);
+	assert_true(p->mismatches()[0].input.node == tpl);
+	assert_string_equal(p->mismatches()[0].input.port.c_str(), "in");
+	auto inserted = f.g->insert_conversions(*p);
+	assert_int_equal(inserted.size(), 1);
+	auto snap = f.g->snapshot();
+	auto into = std::ranges::find(snap->wires(), snap->pin_of({tpl, "in"}).value(), &wire_record::to);
+	assert_true(into != snap->wires().end());
+	assert_true(snap->endpoint_of(into->from).value().node == inserted[0]);
+
+	auto again = f.compile_now();
+	assert_true(again->mismatches().empty());
+	assert_true(again->disabled().empty());
+}
+
+// What fails inside a template, while compiling or while running, shows on the template node.
+static void test_template_inner_failure_shown(void**)
+{
+	{
+		fixture f; // no converter: the mismatch inside stays
+		auto    s = data::create();
+		s->set_string("wants", "hdr");
+		auto file = single(f, "com.example.wants-hdr", add_id, s);
+		f.lib->add(file);
+		node_id src, snk;
+		auto    tpl = f.between(template_node_settings(*file), src, snk);
+		auto    p   = f.compile_now();
+		auto*   d   = diag_of(p->disabled(), tpl);
+		assert_non_null(d);
+		assert_true(d->message.starts_with(std::string("inner node ") + add_id));
+		assert_true(d->message.contains("format mismatch on in"));
+		// Only nodes of the graph itself are named.
+		for (auto& e : p->disabled()) {
+			assert_true(e.node == tpl || e.node == snk);
+		}
+	}
+	{
+		fixture f;
+		auto    s = data::create();
+		s->set_bool("throw", true);
+		auto file = single(f, "com.example.throws", "com.example.fake.throw", s);
+		f.lib->add(file);
+		node_id src, snk;
+		auto    tpl = f.between(template_node_settings(*file), src, snk);
+		auto    p   = f.compile_now();
+		assert_true(p->disabled().empty());
+		f.exec->set_plan(p);
+		f.exec->tick(snk, 0);
+		auto  list = f.exec->disabled();
+		auto* d    = diag_of(list, tpl);
+		assert_non_null(d);
+		assert_true(d->message.contains("fake_throw"));
+	}
+}
+
+// result() and output_format() take the outputs of a template node.
+static void test_template_output_result(void**)
+{
+	fixture f;
+	auto    file = plus(f, "com.example.plus-two", 1, 1, 1);
+	f.lib->add(file);
+	node_id src, snk;
+	auto    tpl = f.between(template_node_settings(*file), src, snk);
+	auto    p   = f.compile_now();
+	assert_non_null(p->output_format({tpl, "out"}).get());
+	f.exec->set_plan(p);
+	for (int t = 0; t < 3; ++t) {
+		f.exec->tick(snk, t);
+		// The source counts its runs from 1.
+		assert_int_equal(payload(f.exec->result({tpl, "out"}, t)), t + 1 + 2);
+	}
+	assert_int_equal(payload(f.exec->result({tpl, "out"}, 1)), 1 + 1 + 2);
+}
+
 // A template that cannot be expanded disables its node with a diagnostic, and the rest of the graph compiles.
 static void test_template_failures_disable_node(void**)
 {
@@ -658,6 +769,9 @@ int main()
 		cmocka_unit_test(test_steps_limit_counts_templates),
 		cmocka_unit_test(test_export_packs_non_bundled),
 		cmocka_unit_test(test_export_follows_repeat_and_skips_missing),
+		cmocka_unit_test(test_template_input_conversion),
+		cmocka_unit_test(test_template_inner_failure_shown),
+		cmocka_unit_test(test_template_output_result),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

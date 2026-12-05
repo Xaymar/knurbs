@@ -607,13 +607,23 @@ namespace knurbs::graph {
 			std::vector<candidate> candidates;
 			{
 				std::lock_guard guard(mutex_);
+				// The mismatches are on the graph's own inputs (those of an expanded template or repeat node included),
+				// so the wires are those of the snapshot the plan was compiled from, before the expansion.
+				const auto& source = *from_plan.source;
 				for (const format_mismatch& m : from_plan.mismatch_list) {
-					auto in_pin = from_plan.snap->pin_of(m.input);
+					// The input pin (a node may have an output of the same name).
+					std::optional<pin_id> in_pin;
+					if (auto rec = std::ranges::find(source.nodes(), m.input.node, &node_record::id); rec != source.nodes().end()) {
+						auto pin = std::ranges::find_if(rec->pins, [&](const pin_record& p) { return !p.output && p.key == m.input.port; });
+						if (pin != rec->pins.end()) {
+							in_pin = pin->id;
+						}
+					}
 					if (!in_pin || !m.offered || !m.wanted) {
 						continue;
 					}
 					// The wire the plan was compiled with; it has to be there still.
-					auto& wires         = from_plan.snap->wires();
+					auto& wires         = source.wires();
 					auto  compiled_wire = std::ranges::find_if(wires, [&](const wire_record& w) { return w.to == *in_pin; });
 					if (compiled_wire == wires.end() || !current_wire(compiled_wire->from, *in_pin)) {
 						continue;
