@@ -340,7 +340,7 @@ static void test_load_c_module(void**)
 		auto t = c->registry().find("com.example.fake.c");
 		assert_true(static_cast<bool>(t));
 		assert_true(t->id() == "com.example.fake.c");
-		assert_true(t->kind() == knurbs::type_kind::source);
+		assert_true(t->kind() == knurbs::type_kind::node);
 		assert_int_equal(t->version(), 2);
 		auto settings = knurbs::data::create();
 		t->defaults(*settings);
@@ -350,7 +350,7 @@ static void test_load_c_module(void**)
 
 		// The alias fake-c added through the C API resolves through the C++ find.
 		assert_ptr_equal(c->registry().find("fake_c_old").get(), t.get());
-		assert_true(c->registry().list(knurbs::type_kind::source).size() >= 2);
+		assert_true(c->registry().list(knurbs::type_kind::node).size() >= 2);
 	}
 
 	// Both were recorded as fake-c's; dropping the last reference to the type frees its param.
@@ -418,7 +418,7 @@ namespace {
 
 	struct knurbs_type_info make_type_info(const char* id, int* freed)
 	{
-		return {sizeof(struct knurbs_type_info), id, KNURBS_TYPE_FILTER, 1, nullptr, nullptr, freed, count_free};
+		return {sizeof(struct knurbs_type_info), id, KNURBS_TYPE_SERVICE, 1, nullptr, nullptr, freed, count_free};
 	}
 
 	// A later version of knurbs_type_info, with a field this version does not know.
@@ -477,7 +477,7 @@ static void test_c_registry_add_checks_info(void**)
 		auto t = c->registry().find("com.example.c.checked");
 		assert_true(static_cast<bool>(t));
 		assert_true(t->id() == "com.example.c.checked");
-		assert_true(t->kind() == knurbs::type_kind::filter);
+		assert_true(t->kind() == knurbs::type_kind::service);
 		auto settings = knurbs::data::create();
 		t->defaults(*settings);
 		assert_int_equal(settings->get_int("level"), 3);

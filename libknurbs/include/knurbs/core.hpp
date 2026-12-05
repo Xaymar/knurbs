@@ -13,6 +13,10 @@ namespace knurbs {
 	class module_manager;
 	class registry;
 
+	namespace graph {
+		class domain_registry;
+	}
+
 	namespace detail {
 		class core_impl;
 	}
@@ -65,6 +69,10 @@ namespace knurbs {
 		// The type registry. Its members throw error::core_gone once shutdown has begun; the reference itself stays
 		// valid for as long as the core is held.
 		knurbs::registry& registry() const;
+
+		// The graph domains (pipeline, shader, ...). The pipeline domain is registered at creation. Throws
+		// error::core_gone from its members once shutdown has begun.
+		graph::domain_registry& graph_domains() const;
 
 		// Finds and loads the core's modules. load() throws error::core_gone once shutdown has begun.
 		knurbs::module_manager& modules() const;

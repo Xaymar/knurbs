@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "graph/core-nodes.hpp"
 #include "knurbs/error.hpp"
 #include "knurbs/module.hpp"
 #include "knurbs/registry.hpp"
@@ -81,6 +82,8 @@ namespace knurbs {
 		}
 		ref<thread::task_queue> destruction_queue = thread::task_queue::create("knurbs-destroy", logger);
 		ref<core>               result            = make<detail::core_impl>(logger, std::move(destruction_queue));
+		graph::detail::register_pipeline_domain(result->graph_domains());
+		graph::detail::register_core_node_types(result->registry());
 		logger->info("knurbs {}.{}.{} core started", version::major, version::minor, version::patch);
 		return result;
 	}
@@ -100,6 +103,11 @@ namespace knurbs {
 	knurbs::registry& core::registry() const
 	{
 		return static_cast<const detail::core_impl*>(this)->registry();
+	}
+
+	graph::domain_registry& core::graph_domains() const
+	{
+		return static_cast<const detail::core_impl*>(this)->graph_domains();
 	}
 
 	knurbs::module_manager& core::modules() const

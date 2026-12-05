@@ -58,6 +58,32 @@ target_sources(
     source/data-impl.hpp
     source/data.cpp
     source/error.cpp
+    source/graph/compiler.cpp
+    source/graph/core-nodes.cpp
+    source/graph/core-nodes.hpp
+    source/graph/dispatch.hpp
+    source/graph/domain-impl.hpp
+    source/graph/domain.cpp
+    source/graph/executor-impl.hpp
+    source/graph/executor.cpp
+    source/graph/file.cpp
+    source/graph/graph-impl.hpp
+    source/graph/graph-parse.cpp
+    source/graph/graph-parse.hpp
+    source/graph/graph.cpp
+    source/graph/instance-holder.cpp
+    source/graph/instance-holder.hpp
+    source/graph/instance-store.cpp
+    source/graph/instance-store.hpp
+    source/graph/node.cpp
+    source/graph/plan-impl.hpp
+    source/graph/subgraph.cpp
+    source/graph/subgraph.hpp
+    source/graph/templates-impl.hpp
+    source/graph/templates.cpp
+    source/graph/types.cpp
+    source/graph/typing.cpp
+    source/graph/typing.hpp
     source/locale.cpp
     source/log.cpp
     source/module-loader.cpp
@@ -70,6 +96,7 @@ target_sources(
     source/registry-impl.hpp
     source/registry.cpp
     source/thread.cpp
+    source/uuid.cpp
     source/version.cpp
 )
 
