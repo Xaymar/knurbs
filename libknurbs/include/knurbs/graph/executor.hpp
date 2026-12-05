@@ -99,7 +99,8 @@ namespace knurbs::graph {
 			// Called once per plan in which a node reported a format change, on a worker thread, never twice at once and
 			// with no executor lock held; may be empty. A throw is caught and logged at level::error. Not called after
 			// stop() (requests still pending then are dropped, and later ones are logged at level::warning and dropped),
-			// since there are no workers to run it on.
+			// since there are no workers to run it on. The executor holds it: reach the executor through a
+			// weak<executor> captured here, since a ref would keep the executor alive forever.
 			knurbs::move_only_function<void()> recompile_needed;
 		};
 
@@ -116,7 +117,10 @@ namespace knurbs::graph {
 		// queue never waits for a process). Instances are released on the destruction queue, whichever thread lets go
 		// of them last (see compile()), so never on a ticking thread. Once the core has shut down (its queue is
 		// stopped) the deactivate() runs on the calling thread instead, after set_plan has let go of its locks (or on
-		// the thread whose process ended last).
+		// the thread whose process ended last). That is why set_plan must not be called from inside a node call
+		// (process, update, ... of any node): it would call into a node from there. It may be called from
+		// recompile_needed. The instances that `p` runs are update()d to its settings lazily, on the first tick that
+		// reaches them, not here.
 		void set_plan(ref<plan> p);
 
 		// Runs root's schedule for time `t`, including its deferred section, and returns when it has run. Throws

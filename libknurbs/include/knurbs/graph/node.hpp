@@ -110,7 +110,8 @@ namespace knurbs::graph {
 	class KNURBS_API node_instance : public object {
 		public:
 		// The instance runs with `settings` from now on (create() got the first ones). Called by the executor when a plan
-		// with other settings first reaches the instance, never while another call into it is in flight.
+		// with other settings first reaches the instance (lazily, on the first tick of that plan that runs it, or asks it
+		// for active_inputs()), never while another call into it is in flight.
 		virtual void update(const data& /*settings*/) {}
 		// Format resolution while a plan is compiled, for the settings of that plan: the instance may still run under
 		// an older plan meanwhile (with other settings), so these must not change its state.

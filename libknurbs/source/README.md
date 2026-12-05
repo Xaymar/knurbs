@@ -21,7 +21,7 @@ Order, outermost first. A lock may only be taken while holding locks of an earli
 | 1 | `plan_lock_` | `set_plan` serialisation, `plan_seq_`; held across `prepare()` | `mutex_`, `node_runtime::lock`, `instance_holder::lock_` |
 | 2 | `mutex_` (executor) | `current_`, `states_`, every node's `cache` and `captures` and `done` waits, `captured_for` | `node_runtime::lock` (`set_plan`, `timings`), `instance_holder::lock_` (`set_plan`) |
 | 3 | `node_runtime::lock` | counters and timings, `failed`/`failure`, settings and result generations, `users`, `last_active` | `instance_holder::lock_` (`claim_idle`) |
-| 4 | `instance_holder::lock_` | the lifecycle state, `in_flight_`, the applied settings, retirement | nothing |
+| 4 | `instance_holder::lock_` | the lifecycle state, `in_flight_`, `processing_`, the applied settings, retirement | nothing |
 
 Leaf locks (nothing else is taken while they are held, and they are never held together with one another):
 `pool_lock_` (worker queue, tasks, `stopping_`, recompile counters, worker bookkeeping, and `workers_`: `stop()` takes
@@ -49,5 +49,6 @@ Details:
   `recompile_needed` runs on a worker with no lock held.
 - `instance_store::acquire` calls `node_type::create` outside `mutex_`; replaced entries and those dropped by
   `retain_only` are released after the lock.
-- Waiting: besides `done`, a thread waits on `instance_holder::changed_` (a transition or update in flight) and
+- Waiting: besides `done`, a thread waits on `instance_holder::changed_` (a transition, an update or another
+  `process()` of the instance in flight) and
   `level_job::finished`. None of these waits is entered with another lock held (the holder wait holds only `lock_`).

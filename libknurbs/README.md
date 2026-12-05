@@ -52,7 +52,7 @@ graph; the model itself knows nothing about video or audio.
 
 - **Domain** (`domain`): names the port types of one kind of graph and their classes (every type is in the class
   `any`). It is frozen when the first graph is created on it. The core registers the pipeline domain (`com.xaymar.knurbs.graph.pipeline`). Bridges
-  (`register_bridge`) and format converters tell the graph which node converts between two types or two formats.
+  (`set_bridge`) and format converters tell the graph which node converts between two types or two formats.
 - **Port type**: a fixed type ID, or a type variable (a name local to the node, with an optional class constraint)
   that is bound by the first wire. A `format` (implemented by the layer that owns the data) says more than the type.
 - **Groups and slots**: a node's ports are in groups. A single group is a set of ordinary ports; a variadic group is a
@@ -95,13 +95,16 @@ For callers of the executor:
   that share nodes must be ticked in step: the `history` window is counted across all roots, so a root that falls more
   than `history` timestamps behind finds its shared nodes evicted and runs them again.
 - `set_plan()` may be called from any thread, concurrently with ticks, and calls are serialised. It takes effect at the
-  next tick boundary of each root; ticks in progress finish on their plan. It must not be called from inside a node
-  call (`process`, `update`, ... of any node), which could not wait for it. It may be called from `recompile_needed`.
-  It does not wait for running processes.
+  next tick boundary of each root; ticks in progress finish on their plan. It does not block on running processes. It
+  must not be called from inside a node call (`process`, `update`, ... of any node): once the core has shut down (its
+  destruction queue is stopped), the `deactivate()` of an instance it retires runs inline on the calling thread, which
+  would call into a node from inside a node call. It may be called from `recompile_needed`.
 - Compiling (`compile()`) may run while the executor ticks. It never `update()`s an existing instance: settings belong
-  to plans, and the executor updates an instance when a plan with other settings first reaches it.
+  to plans, and the executor updates an instance when a plan with other settings first reaches it: lazily, on the
+  first tick of the new plan that runs the node (or asks it for `active_inputs()`), not in `set_plan()`.
 - `recompile_needed` is called on a worker thread, once per stale plan, never twice at once, with no executor lock held.
-  It may call `compile()` and `set_plan()`. After `stop()` it is not called.
+  It may call `compile()` and `set_plan()`. After `stop()` it is not called. The executor holds the callback, so it
+  should reach the executor through a `weak<executor>`: a `ref` captured in it keeps the executor alive forever.
 - `stop()` is idempotent and may be called from anywhere, including a worker; ticks after it run on the calling thread
   alone.
 - The last reference to a plan, an instance or retired state can be dropped on any thread; the objects are released on
