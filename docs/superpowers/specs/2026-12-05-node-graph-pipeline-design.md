@@ -207,6 +207,12 @@ model, type checking, cycle checks and the file format exist once.
   removed together (Xaymar, 2026-12-05). A scene layer is a slot with a
   `video` and an `audio` input; a transition has exactly two such slots.
   Scenes and transitions are the first users, but any node type can use them.
+- **IDs are UUIDs.** Nodes, slots and pins get time-and-random UUIDs
+  (UUIDv7), so no two IDs on one system ever collide (Xaymar, 2026-12-05).
+  Wires connect pins, not positions, so reordering slots never rewrites a
+  wire. Nodes inside an expanded template or repeat group get IDs derived
+  from the parent's, which keeps them stable across recompiles and unique
+  across stacked graphs.
 - **Same type only.** Ports can be typed by a type variable with a
   constraint instead of a fixed type. Xaymar's example: a shader Add node takes
   any number of operands of one numeric type (`half`, `float`, `double`,

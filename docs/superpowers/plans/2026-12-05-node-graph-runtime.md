@@ -178,28 +178,35 @@ else (model, type checking, cycles, file format) is shared.
 ### Task 3: The graph model: slots and type variables
 
 **Files:**
+- Create: `libknurbs/include/knurbs/uuid.hpp`, `libknurbs/source/uuid.cpp`
 - Create: `libknurbs/include/knurbs/graph/graph.hpp`
 - Create: `libknurbs/source/graph/graph-impl.hpp`, `libknurbs/source/graph/graph.cpp`, `libknurbs/source/graph/typing.hpp`, `libknurbs/source/graph/typing.cpp`
-- Test: `libknurbs/tests/test_graph_model.cpp`, `libknurbs/tests/test_graph_typing.cpp`
+- Test: `libknurbs/tests/test_uuid.cpp`, `libknurbs/tests/test_graph_model.cpp`, `libknurbs/tests/test_graph_typing.cpp`
+
+Node, slot and pin IDs are time-and-random UUIDs (UUIDv7), so no two IDs on one
+system ever collide; stacked graphs (templates) derive theirs from the parent
+(Xaymar, 2026-12-05).
 
 **Interfaces:**
 - Consumes: Tasks 1 and 2; `core::registry()`, `core::graph_domains()`.
 - Produces (namespace `knurbs::graph`):
-  - `using node_id = std::uint64_t;` (never reused within one graph; 0 is invalid)
-  - `struct endpoint { node_id node; std::string port; };` (`port` is a port key)
-  - `struct slot_record { std::string group; std::vector<ref<data>> settings; };` (one `data` per slot, in slot order)
-  - `struct node_record { node_id id; std::string type_id; std::uint32_t type_version; ref<data> settings; std::vector<slot_record> slots; std::map<std::string, std::string, std::less<>> bound_types; bool missing; };` (`bound_types`: type variable → type ID, for the variables currently fixed)
-  - `struct wire_record { endpoint from; endpoint to; };`
-  - `struct published_record { std::string name; endpoint output; };`
-  - `class snapshot : public object` (immutable): `std::string_view domain() const noexcept; std::uint64_t revision() const noexcept; const std::vector<node_record>& nodes() const noexcept; const std::vector<wire_record>& wires() const noexcept; const std::vector<published_record>& published() const noexcept;`
+  - In namespace `knurbs` (`knurbs/uuid.hpp`): `class uuid` — 16 bytes, value type, `==`, `<=>`, `std::hash` specialisation. `static uuid generate();` (UUIDv7: 48-bit Unix milliseconds, version 7, variant 10, then random bits from a per-process CSPRNG-seeded generator; IDs made in the same millisecond by one process are strictly increasing, using the 12-bit `rand_a` field as a counter). `static uuid derive(const uuid& parent, std::string_view name);` (deterministic UUIDv8: version 8, variant 10, the remaining 122 bits from a 128-bit hash of `parent` and `name`; used for nodes and pins created by expanding templates and repeat groups). `static std::optional<uuid> parse(std::string_view);` (canonical lowercase or uppercase 8-4-4-4-12) `std::string to_string() const;` (lowercase 8-4-4-4-12) `bool is_nil() const noexcept;`
+  - `using node_id = uuid; using slot_id = uuid; using pin_id = uuid;` (the nil UUID is invalid)
+  - `struct endpoint { node_id node; std::string port; };` (`port` is a port key, resolved against current slot positions; a convenience for callers)
+  - `struct pin_record { pin_id id; std::string key; bool output; };` (`key` is the port key at the slot's current position)
+  - `struct slot_record { slot_id id; std::string group; ref<data> settings; };`
+  - `struct node_record { node_id id; std::string type_id; std::uint32_t type_version; ref<data> settings; std::vector<slot_record> slots; std::vector<pin_record> pins; std::map<std::string, std::string, std::less<>> bound_types; bool missing; };` (`slots` in slot order per group; `bound_types`: type variable → type ID, for the variables currently fixed)
+  - `struct wire_record { pin_id from; pin_id to; };` Wires reference pins, never positions.
+  - `struct published_record { std::string name; pin_id output; };`
+  - `class snapshot : public object` (immutable): `std::string_view domain() const noexcept; std::uint64_t revision() const noexcept; const std::vector<node_record>& nodes() const noexcept; const std::vector<wire_record>& wires() const noexcept; const std::vector<published_record>& published() const noexcept; std::optional<endpoint> endpoint_of(pin_id) const; std::optional<pin_id> pin_of(const endpoint&) const;`
   - `class graph : public object` (thread-safe, one mutex):
     - `static ref<graph> create(ref<core> c, std::string_view domain_id);` (holds a `weak<core>`; freezes the domain)
-    - `node_id add_node(std::string_view type_id, ref<data> settings);` A type of another domain throws `error::invalid_argument`. An unknown type ID is allowed and the node is `missing` (spec, Templates "Safety"); its ports are whatever wires reference, and type checks are skipped on its side. New nodes start with `min` slots in every variadic group.
+    - `node_id add_node(std::string_view type_id, ref<data> settings);` Gives the node a fresh `uuid::generate()` ID and a fresh pin ID for each of its ports. A type of another domain throws `error::invalid_argument`. An unknown type ID is allowed and the node is `missing` (spec, Templates "Safety"); its pins are created on demand by whatever wires reference, and type checks are skipped on its side. New nodes start with `min` slots in every variadic group.
     - `void remove_node(node_id);` (also removes its wires and publications)
     - `void set_settings(node_id, ref<data>);`
-    - Slots: `std::uint32_t slot_count(node_id, std::string_view group) const;` `std::uint32_t add_slot(node_id, std::string_view group, std::optional<std::uint32_t> at = {});` `void remove_slot(node_id, std::string_view group, std::uint32_t slot);` `void move_slot(node_id, std::string_view group, std::uint32_t from, std::uint32_t to);` `ref<data> slot_settings(node_id, std::string_view group, std::uint32_t slot) const;` `void set_slot_settings(node_id, std::string_view group, std::uint32_t slot, ref<data>);` Removing or moving a slot renumbers the slots after it and moves their wires, publications and settings with them. `remove_slot` below `min` throws `error::invalid_argument`.
+    - Slots: `std::uint32_t slot_count(node_id, std::string_view group) const;` `std::uint32_t add_slot(node_id, std::string_view group, std::optional<std::uint32_t> at = {});` `void remove_slot(node_id, std::string_view group, std::uint32_t slot);` `void move_slot(node_id, std::string_view group, std::uint32_t from, std::uint32_t to);` `ref<data> slot_settings(node_id, std::string_view group, std::uint32_t slot) const;` `void set_slot_settings(node_id, std::string_view group, std::uint32_t slot, ref<data>);` Every slot has a `slot_id` and its ports have pin IDs, created with the slot. Slot numbers in port keys are positions; removing or moving a slot only changes positions, so wires, publications and slot settings stay attached to their pins and slots without being rewritten. `remove_slot` drops the wires on that slot's pins. `remove_slot` below `min` throws `error::invalid_argument`. `pin_id pin(const endpoint&) const;` and `endpoint endpoint_of(pin_id) const;` translate (`error::not_found` for unknown ones).
     - `std::vector<node_id> connect(const endpoint& output, const endpoint& input);` Returns the nodes it inserted (usually none). When the two fixed types differ and the domain has a bridge for that pair, `connect` adds the bridge node and wires `output → bridge.in` and `bridge.out → input` instead, in one edit (one revision step); without a bridge it throws the type mismatch as below. Inserted nodes get the settings key `auto-inserted` = true, so editors can mark them. Connecting to slot `n == slot_count` of a variadic group adds that slot first. A slot number above `slot_count`, or adding a slot beyond `max`, throws `error::out_of_range`.
-    - `void disconnect(const endpoint& input);` In an `auto_shrink` group, a slot left with no wires is removed (renumbering as above), but never below `min`.
+    - `void disconnect(const endpoint& input);` In an `auto_shrink` group, a slot left with no wires is removed (later slots move up one position), but never below `min`.
     - `void publish(const endpoint& output, std::string_view name);` / `void unpublish(std::string_view name);`
     - `std::optional<std::string> port_type(const endpoint&) const;` the fixed type, the bound type of its variable, or empty while the variable is unbound.
     - `ref<snapshot> snapshot() const;`
@@ -207,7 +214,13 @@ else (model, type checking, cycles, file format) is shared.
   - **Type checking** (`typing.cpp`): on `connect`, the output's type and the input's type are unified. A fixed type against a fixed type must be equal. A variable that is unbound binds to the other side's type if that type is in the variable's constraint class; all ports of that node using the same variable then have that type. Two unbound variables on both sides can't be connected (`error::invalid_argument`, "connect a typed port first"). On `disconnect` and slot removal, a node's variable is unbound again when no wire on any of its ports using that variable remains. A type change of a bound variable never happens implicitly: to change `int` to `float`, the user disconnects first.
   - Errors: unknown node → `error::not_found`; unknown port, an output used as input or the other way round, a type mismatch (message `"type mismatch: <a> vs <b>"`), a type outside a variable's constraint (message `"<type> is not <class>"`), invalid published name → `error::invalid_argument`; an input that already has a wire, a duplicate published name → `error::already_exists`. Ports of a node come from `node_type::ports(settings)`; changing settings so a connected port disappears drops that wire.
 
-- [ ] **Step 1: Write the failing tests** in `test_graph_model.cpp`:
+- [ ] **Step 1: Write the failing tests** in `test_uuid.cpp`:
+  - `test_generate_v7_fields`: version nibble 7, variant bits `10`, and the first 48 bits within ±1000 ms of `std::chrono::system_clock::now()` in Unix ms.
+  - `test_generate_unique_and_increasing`: 100 000 IDs from one thread are all distinct and strictly increasing; 4 threads × 25 000 IDs are all distinct.
+  - `test_derive_deterministic`: `derive(p, "3/abc")` twice is equal, differs for another name or parent, has version 8 and variant `10`.
+  - `test_parse_round_trip`: `parse(u.to_string()) == u`; `parse` of an uppercase form works; `parse("not-a-uuid")`, a 35-character string and one with a non-hex digit give `nullopt`.
+- [ ] **Step 1b: Write the failing tests** in `test_graph_model.cpp`:
+  - `test_ids_are_uuids`: every node and pin ID in a snapshot is a version-7 UUID, and all are distinct.
   - `test_add_connect_snapshot`: source → add → sink; snapshot has 3 nodes, 2 wires; revision is 5 (3 adds, 2 connects).
   - `test_wrong_domain_rejected`: adding `fake_num_add` to a pipeline graph throws `error::invalid_argument`.
   - `test_fan_out`: one `fake_source.out` connected to two `fake_add.in`; both wires present.
@@ -216,10 +229,10 @@ else (model, type checking, cycles, file format) is shared.
   - `test_bridge_inserted_on_connect`: with a fake upload node set as the `video-cpu → video-gpu` bridge, `connect(cpu_source.out, gpu_sink.in)` returns one node ID; the snapshot holds that node (type = fake upload, `auto-inserted` true) and the wires `cpu_source.out → upload.in` and `upload.out → gpu_sink.in`; the revision advanced by exactly one.
   - `test_inserted_bridge_is_ordinary`: the inserted node can be removed or have its settings changed like any other node.
   - `test_variadic_grows_on_connect`: `fake_mix` starts with 0 slots; connecting to `in.0` then `in.1` gives `slot_count == 2`; connecting to `in.3` throws `error::out_of_range`.
-  - `test_auto_shrink_renumbers`: three wires into `in.0..2`; disconnect `in.1`: `slot_count == 2` and the wire formerly on `in.2` is now on `in.1`.
-  - `test_group_slots_move_together`: `fake_scene` with `add_slot("layer")` twice: ports `layer.0.video`, `layer.0.audio`, `layer.1.video`, `layer.1.audio` exist; `remove_slot(layer, 0)` drops both wires of slot 0 and renumbers slot 1's wires and its slot settings to slot 0.
+  - `test_auto_shrink_moves_up`: three wires into `in.0..2`; remember the pin ID of `in.2`; disconnect `in.1`: `slot_count == 2`, the remembered pin now has key `in.1` and still carries its wire (same `wire_record`).
+  - `test_group_slots_move_together`: `fake_scene` with `add_slot("layer")` twice: ports `layer.0.video`, `layer.0.audio`, `layer.1.video`, `layer.1.audio` exist; `remove_slot(layer, 0)` drops both wires of slot 0; slot 1 (same `slot_id`, same settings, same pin IDs and wires) is now at position 0.
   - `test_no_auto_shrink_keeps_slot`: disconnecting both ports of a `fake_scene` layer keeps the slot and its settings.
-  - `test_move_slot`: `move_slot(layer, 2, 0)` reorders wires and slot settings.
+  - `test_move_slot`: `move_slot(layer, 2, 0)`: the slot IDs come in the new order, and no `wire_record` changed.
   - `test_max_slots`: a fake transition (group `scene`, `min = max = 2`) starts with 2 slots; connecting to `scene.2.video` and `add_slot` both throw `error::out_of_range`.
   - `test_min_slots`: `fake_num_add` starts with 2 slots; `remove_slot` below 2 throws `error::invalid_argument`; disconnecting in an auto-shrink group never goes below 2.
   - `test_remove_node_drops_wires_and_publications`.
@@ -314,7 +327,7 @@ inserts convert nodes as ordinary nodes.
 - Produces:
   - Core node type `com.xaymar.knurbs.graph.repeat`. Settings: `count` (int), `graph` (object: `nodes`, `wires` arrays as in Task 12), `inputs`, `outputs`, `carried`, `collect` (arrays of objects `{ "name", "node", "port", "type" }`; `carried` entries have `"input-node"`, `"input-port"`, `"output-node"`, `"output-port"`). Its ports: one input per `inputs` and `carried` entry, one output per `outputs` and `carried` entry, and one `video-list` output per `collect` entry.
   - Core node type `com.xaymar.knurbs.graph.index`: input `list` (`video-list`), output `out` (`video-gpu`). Settings: `index` (int, default 0), `mode` (`"absolute"`, `"iteration"`, `"reverse-iteration"`). In `iteration` mode the index is `repeat-iteration + index`; in `reverse-iteration` it is `repeat-count - 1 - repeat-iteration + index`.
-  - Expansion (internal, `expand_subgraphs(...)`): before validation, the compiler unrolls every repeat node into `count` copies of its subgraph. Iteration `i`'s carried outputs feed iteration `i+1`'s carried inputs; iteration 0 takes the repeat node's carried inputs; the last iteration's carried outputs are the repeat node's carried outputs. Each copied node's settings get the reserved keys `repeat-iteration` and `repeat-count` (innermost group wins). Collected outputs become one internal collect node producing a `value_list` in iteration order. Expanded node IDs are derived deterministically from `(repeat node id, iteration, inner node id)` so instances survive recompiles.
+  - Expansion (internal, `expand_subgraphs(...)`): before validation, the compiler unrolls every repeat node into `count` copies of its subgraph. Iteration `i`'s carried outputs feed iteration `i+1`'s carried inputs; iteration 0 takes the repeat node's carried inputs; the last iteration's carried outputs are the repeat node's carried outputs. Each copied node's settings get the reserved keys `repeat-iteration` and `repeat-count` (innermost group wins). Collected outputs become one internal collect node producing a `value_list` in iteration order. Expanded node and pin IDs are `uuid::derive(repeat node ID, "<iteration>/<inner ID>")`, so they are the same on every compile and instances survive recompiles.
   - Limits: `count < 1` or `count > compile_options::max_repeat_count`, or more than `max_steps` nodes after expansion, throw `error::invalid_argument` naming the repeat node. Nested repeat groups multiply.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_repeat.cpp`:
@@ -324,7 +337,7 @@ inserts convert nodes as ordinary nodes.
   - `test_repeat_ids_stable`: two compiles of the same graph give the same expanded IDs, and instances are reused.
   - `test_repeat_settings_keys`: a fake inside sees `repeat-iteration` 0..3 and `repeat-count` 4.
 - [ ] **Step 2: Run** `ctest -R test_graph_repeat`. Expected: FAIL.
-- [ ] **Step 3: Implement.** Expanded IDs: a 64-bit hash (FNV-1a over the three numbers) with the top bit set; a collision with an existing ID throws `error::unknown` (tested only by review).
+- [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** again. Expected: PASS.
 - [ ] **Step 5: Commit** `libknurbs: Expand repeat groups in the graph compiler`.
 
@@ -465,7 +478,7 @@ inserts convert nodes as ordinary nodes.
 - Produces:
   - `ref<data> to_data(const snapshot&, const template_header& = {});`
   - `ref<graph> from_data(ref<core> c, const data& file);` (throws `error::invalid_argument` for a malformed file, `error::version_mismatch` for a newer `format`)
-  - `struct template_header { std::string id; std::string name; std::string author; std::uint32_t version = 0; std::vector<exposed_port> inputs; std::vector<exposed_port> outputs; std::vector<exposed_parameter> parameters; };` with `struct exposed_port { std::string name; std::string type; endpoint target; };` and `struct exposed_parameter { std::string name; node_id node; std::string key; };` A root graph has an empty `id`.
+  - `struct template_header { std::string id; std::string name; std::string author; std::uint32_t version = 0; std::vector<exposed_port> inputs; std::vector<exposed_port> outputs; std::vector<exposed_parameter> parameters; };` with `struct exposed_port { std::string name; std::string type; pin_id target; };` and `struct exposed_parameter { std::string name; node_id node; std::string key; };` A root graph has an empty `id`.
   - `template_header read_header(const data& file);`
   - File shape (all keys lowercase, `data_array` holds only objects):
 
@@ -474,16 +487,19 @@ inserts convert nodes as ordinary nodes.
   "format": 1,
   "id": "com.example.bloom", "name": "Bloom", "author": "…", "version": 3,
   "domain": "com.xaymar.knurbs.graph.pipeline",
-  "inputs":  [{ "name": "in",  "type": "video-gpu", "node": 1, "port": "in"  }],
-  "outputs": [{ "name": "out", "type": "video-gpu", "node": 4, "port": "out" }],
-  "parameters": [{ "name": "radius", "node": 2, "key": "radius" }],
-  "nodes": [{ "id": 1, "type": "com.xaymar.knurbs.filter.blur", "type-version": 2, "settings": { },
-             "slots": [{ "group": "layer", "settings": [{ }, { }] }] }],
-  "wires": [{ "from-node": 1, "from-port": "out", "to-node": 2, "to-port": "in" }],
-  "published": [{ "name": "cam-soft", "node": 4, "port": "out" }]
+  "inputs":  [{ "name": "in",  "type": "video-gpu", "pin": "0193…-…" }],
+  "outputs": [{ "name": "out", "type": "video-gpu", "pin": "0193…-…" }],
+  "parameters": [{ "name": "radius", "node": "0193…-…", "key": "radius" }],
+  "nodes": [{ "id": "0193…-…", "type": "com.xaymar.knurbs.filter.blur", "type-version": 2, "settings": { },
+             "slots": [{ "id": "0193…-…", "group": "layer", "settings": { } }],
+             "pins":  [{ "id": "0193…-…", "slot": "0193…-…", "port": "video" },
+                       { "id": "0193…-…", "port": "out" }] }],
+  "wires": [{ "from": "0193…-…", "to": "0193…-…" }],
+  "published": [{ "name": "cam-soft", "pin": "0193…-…" }]
 }
 ```
 
+  - IDs are canonical lowercase UUID strings. A pin names its port and, for a slot port, its slot; slots are listed in position order per group.
   - Loading runs `node_type::migrate(settings, saved type-version)` when the installed type's `version()` is newer, and keeps missing types as missing nodes with their settings and wires untouched. Saving a missing node writes back exactly what was loaded.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_file.cpp`:
@@ -492,7 +508,7 @@ inserts convert nodes as ordinary nodes.
   - `test_migrate_called`: a fake type at `version() == 3` loading `type-version: 1` sees `migrate(settings, 1)` once.
   - `test_newer_format_rejected`: `format: 2` throws `error::version_mismatch`.
   - `test_malformed_rejected`: a wire naming a node ID that doesn't exist throws `error::invalid_argument`.
-  - `test_node_ids_preserved`: IDs in the file are the IDs in the loaded graph, and new nodes get IDs above the highest loaded one.
+  - `test_node_ids_preserved`: node, slot and pin UUIDs in the file are the ones in the loaded graph; a node added afterwards gets a fresh UUIDv7 that differs from all of them.
 - [ ] **Step 2: Run** `ctest -R test_graph_file`. Expected: FAIL.
 - [ ] **Step 3: Implement.** `graph` gets an internal `add_node_with_id` used only by `from_data`.
 - [ ] **Step 4: Run** again. Expected: PASS.
@@ -512,7 +528,7 @@ inserts convert nodes as ordinary nodes.
   - `std::string signature(const template_header&);` canonical text of the exposed interface: inputs and outputs as `name:type` sorted by name, then parameters sorted, joined with `;` and `|` (e.g. `"in:video|out:video|radius"`).
   - Template use is a node of type `com.xaymar.knurbs.graph.template` with settings `template-id`, `template-version`, `template-signature` and the exposed parameters by name. Its ports come from the header found in the library (`compile_options::templates`, `ref<template_library>`).
   - Resolution at compile (spec, Templates "Referenced, not copied"): use `newest_compatible(id, signature)`; if none is compatible, use `find(id, template-version)`; if neither exists, the node is disabled with `"missing template <id> <version>"` and keeps its wires.
-  - Expansion reuses Task 6's subgraph inlining: exposed inputs and outputs map onto inner endpoints, exposed parameters overwrite the inner node's settings key. Expanded IDs are derived like repeat groups, with the template node's ID.
+  - Expansion reuses Task 6's subgraph inlining: exposed inputs and outputs map onto inner endpoints, exposed parameters overwrite the inner node's settings key. Expanded IDs are derived like repeat groups: `uuid::derive(template node ID, "<inner ID>")`.
   - `ref<data> export_collection(const snapshot&, const template_library&, const std::vector<std::string>& bundled_ids);` returns `{ "graph": <file>, "templates": [<file>, …] }` with every non-bundled template the graph uses (transitively); `void import_collection(const data&, template_library&)` adds them.
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_templates.cpp`:
