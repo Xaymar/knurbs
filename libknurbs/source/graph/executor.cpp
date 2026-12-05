@@ -124,11 +124,22 @@ namespace knurbs::graph {
 			workers_.reserve(count);
 			worker_ids_.reserve(count);
 			// The workers take pool_lock_ before they look at anything else.
-			std::lock_guard guard(pool_lock_);
-			for (std::uint32_t i = 0; i < count; ++i) {
-				workers_.emplace_back([this, i] { worker_main(i); });
-				worker_ids_.push_back(workers_.back().get_id());
-				++running_workers_;
+			std::unique_lock guard(pool_lock_);
+			try {
+				for (std::uint32_t i = 0; i < count; ++i) {
+					workers_.emplace_back([this, i] { worker_main(i); });
+					worker_ids_.push_back(workers_.back().get_id());
+					++running_workers_;
+				}
+			} catch (...) {
+				// A thread could not be started: the ones that were leave before the executor goes away.
+				stopping_ = true;
+				guard.unlock();
+				pool_wake_.notify_all();
+				for (auto& w : workers_) {
+					w.join();
+				}
+				throw;
 			}
 		}
 

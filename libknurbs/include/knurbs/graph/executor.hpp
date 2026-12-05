@@ -97,7 +97,8 @@ namespace knurbs::graph {
 			knurbs::move_only_function<void()> recompile_needed;
 		};
 
-		// Throws error::invalid_argument for a null core or store.
+		// Throws error::invalid_argument for a null core or store, and what starting a worker thread throws
+		// (std::system_error), once the workers that did start have been joined.
 		static ref<executor> create(ref<core> c, ref<instance_store> store, options opts);
 
 		// The plan to run; takes effect at the start of the next tick of each root. The plan's instances (those its

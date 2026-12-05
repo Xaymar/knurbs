@@ -2,6 +2,7 @@
 #include <barrier>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <latch>
 #include <memory>
 #include <thread>
@@ -16,6 +17,10 @@
 
 #include "graph-fakes.hpp"
 #include "test.hpp"
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 using knurbs::core;
 using knurbs::data;
@@ -284,6 +289,58 @@ static void test_tick_after_stop_runs_serially(void**)
 	assert_int_equal(rec[1].second, (2 + 1) + (2 + 2));
 }
 
+// Starting a worker thread fails (the address space is limited to what the process uses now, plus room for a few
+// thread stacks): create() throws, after the workers it did start have left, instead of hanging on them.
+static void test_worker_spawn_failure_throws(void**)
+{
+#if defined(__linux__) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+	fixture f(1);
+	std::uint64_t vm_kb = 0;
+	{
+		std::ifstream status("/proc/self/status");
+		std::string   line;
+		while (std::getline(status, line)) {
+			if (line.starts_with("VmSize:")) {
+				vm_kb = std::stoull(line.substr(7));
+			}
+		}
+	}
+	assert_true(vm_kb > 0);
+
+	auto        outcome = std::make_shared<std::atomic<int>>(0); // 1: threw, 2: returned
+	std::latch  limited{1};
+	std::thread creator([&limited, outcome, c = f.c, store = f.store] {
+		limited.wait();
+		try {
+			executor::options o;
+			o.workers = 512;
+			auto e    = executor::create(c, store, std::move(o));
+			outcome->store(2);
+		} catch (...) {
+			outcome->store(1);
+		}
+	});
+
+	rlimit old{};
+	assert_int_equal(getrlimit(RLIMIT_AS, &old), 0);
+	rlimit low = old;
+	low.rlim_cur = static_cast<rlim_t>(vm_kb * 1024 + 96 * 1024 * 1024);
+	assert_int_equal(setrlimit(RLIMIT_AS, &low), 0);
+	limited.count_down();
+	auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (outcome->load() == 0 && std::chrono::steady_clock::now() < limit) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	setrlimit(RLIMIT_AS, &old);
+	if (outcome->load() == 0) {
+		creator.detach();
+		fail_msg("executor::create hung after a worker failed to start");
+	}
+	creator.join();
+	assert_int_equal(outcome->load(), 1);
+#endif
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -292,6 +349,7 @@ int main()
 		cmocka_unit_test(test_concurrent_roots_same_time),
 		cmocka_unit_test(test_throwing_branch_completes_tick),
 		cmocka_unit_test(test_tick_after_stop_runs_serially),
+		cmocka_unit_test(test_worker_spawn_failure_throws),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
