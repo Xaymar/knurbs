@@ -95,8 +95,9 @@ else (model, type checking, cycles, file format) is shared.
 **Interfaces:**
 - Produces (namespace `knurbs::graph`):
   - `class domain : public object`: `static ref<domain> create(std::string_view id);` (reverse-DNS ID) `std::string_view id() const noexcept;` `void add_type(std::string_view type_id, std::initializer_list<std::string_view> classes = {});` (type IDs and class names follow the key naming rules; every type is also in the class `any`) `bool has_type(std::string_view) const;` `bool in_class(std::string_view type_id, std::string_view class_name) const;`. A domain is frozen once a graph uses it (`add_type` then throws `error::unsupported`).
+    - Conversion nodes (inserted automatically but visibly, Xaymar 2026-12-05): `void set_bridge(std::string_view from_type, std::string_view to_type, std::string_view node_type_id);` (a node with one input of `from_type` named `in` and one output of `to_type` named `out`; for the pipeline these are upload `video-cpu → video-gpu` and download `video-gpu → video-cpu`, registered by the GPU-lane plan) `std::optional<std::string> bridge(std::string_view from, std::string_view to) const;` and `void set_converter(std::string_view type, ref<converter>);` `ref<converter> converter_for(std::string_view type) const;` with `class converter : public object { public: virtual std::string node_type_id() const = 0; virtual ref<data> settings(const format& from, const format& to) const = 0; /* empty: can't convert this pair */ };` Bridges and converters may be set after freezing.
   - `class domain_registry` owned by `core` (`core::graph_domains()`, added to `core.hpp`): `void add(ref<domain>);` (`error::already_exists` for a duplicate ID) `ref<domain> find(std::string_view id) const;`
-  - `ref<domain> pipeline_domain(core&);` The core registers `com.xaymar.knurbs.graph.pipeline` at creation with the types `video`, `video-list`, `audio`, `packets`, `control`. The shader domain (`com.xaymar.knurbs.graph.shader`, numeric and texture types) is registered by the shader graph plan, not here.
+  - `ref<domain> pipeline_domain(core&);` The core registers `com.xaymar.knurbs.graph.pipeline` at creation with the types `video-gpu`, `video-cpu` (both in class `video`), `video-list`, `audio`, `packets`, `control`. The shader domain (`com.xaymar.knurbs.graph.shader`, numeric and texture types) is registered by the shader graph plan, not here.
   - `struct type_expr { std::string type; std::string variable; std::string constraint; };` Exactly one of `type` (a fixed type ID) or `variable` (a type variable name local to the node, such as `t`) is set. `constraint` is a class name the variable must stay within (empty means `any`).
   - `enum class arity : std::uint8_t { single, variadic };`
   - `struct port_decl { std::string name; type_expr type; bool required = true; };`
@@ -112,7 +113,7 @@ else (model, type checking, cycles, file format) is shared.
 - Produces: `knurbs::type_kind` becomes `{ node, service }` (pre-1.0 reshape, spec "Plugins and node types").
 
 - [ ] **Step 1: Write the failing tests** in `test_graph_types.cpp`:
-  - `test_pipeline_domain_types`: `pipeline_domain(*core)` has exactly `video`, `video-list`, `audio`, `packets`, `control`, each in class `any`.
+  - `test_pipeline_domain_types`: `pipeline_domain(*core)` has exactly `video-gpu`, `video-cpu`, `video-list`, `audio`, `packets`, `control`, each in class `any`, and `video-gpu` and `video-cpu` in class `video`.
   - `test_domain_classes`: a test domain with `int` and `float` in class `numeric` and `float2` in `vector`: `in_class("int","numeric")` is true, `in_class("float2","numeric")` false.
   - `test_domain_frozen`: after a graph is created on it (Task 3 adds this assertion; here, after calling the internal `freeze()`), `add_type` throws `error::unsupported`.
   - `test_domain_duplicate_id`: adding a second domain with the same ID throws `error::already_exists`.
@@ -195,7 +196,7 @@ else (model, type checking, cycles, file format) is shared.
     - `void remove_node(node_id);` (also removes its wires and publications)
     - `void set_settings(node_id, ref<data>);`
     - Slots: `std::uint32_t slot_count(node_id, std::string_view group) const;` `std::uint32_t add_slot(node_id, std::string_view group, std::optional<std::uint32_t> at = {});` `void remove_slot(node_id, std::string_view group, std::uint32_t slot);` `void move_slot(node_id, std::string_view group, std::uint32_t from, std::uint32_t to);` `ref<data> slot_settings(node_id, std::string_view group, std::uint32_t slot) const;` `void set_slot_settings(node_id, std::string_view group, std::uint32_t slot, ref<data>);` Removing or moving a slot renumbers the slots after it and moves their wires, publications and settings with them. `remove_slot` below `min` throws `error::invalid_argument`.
-    - `void connect(const endpoint& output, const endpoint& input);` Connecting to slot `n == slot_count` of a variadic group adds that slot first. A slot number above `slot_count`, or adding a slot beyond `max`, throws `error::out_of_range`.
+    - `std::vector<node_id> connect(const endpoint& output, const endpoint& input);` Returns the nodes it inserted (usually none). When the two fixed types differ and the domain has a bridge for that pair, `connect` adds the bridge node and wires `output → bridge.in` and `bridge.out → input` instead, in one edit (one revision step); without a bridge it throws the type mismatch as below. Inserted nodes get the settings key `auto-inserted` = true, so editors can mark them. Connecting to slot `n == slot_count` of a variadic group adds that slot first. A slot number above `slot_count`, or adding a slot beyond `max`, throws `error::out_of_range`.
     - `void disconnect(const endpoint& input);` In an `auto_shrink` group, a slot left with no wires is removed (renumbering as above), but never below `min`.
     - `void publish(const endpoint& output, std::string_view name);` / `void unpublish(std::string_view name);`
     - `std::optional<std::string> port_type(const endpoint&) const;` the fixed type, the bound type of its variable, or empty while the variable is unbound.
@@ -209,7 +210,9 @@ else (model, type checking, cycles, file format) is shared.
   - `test_wrong_domain_rejected`: adding `fake_num_add` to a pipeline graph throws `error::invalid_argument`.
   - `test_fan_out`: one `fake_source.out` connected to two `fake_add.in`; both wires present.
   - `test_input_takes_one_wire`: second connect to the same input throws `error::already_exists`.
-  - `test_type_mismatch`: an `audio` output into a `video` input throws `error::invalid_argument` with `"type mismatch: audio vs video"`.
+  - `test_type_mismatch`: an `audio` output into a `video-gpu` input throws `error::invalid_argument` with `"type mismatch: audio vs video-gpu"`; so does `video-cpu` into `video-gpu` while the domain has no bridge for that pair.
+  - `test_bridge_inserted_on_connect`: with a fake upload node set as the `video-cpu → video-gpu` bridge, `connect(cpu_source.out, gpu_sink.in)` returns one node ID; the snapshot holds that node (type = fake upload, `auto-inserted` true) and the wires `cpu_source.out → upload.in` and `upload.out → gpu_sink.in`; the revision advanced by exactly one.
+  - `test_inserted_bridge_is_ordinary`: the inserted node can be removed or have its settings changed like any other node.
   - `test_variadic_grows_on_connect`: `fake_mix` starts with 0 slots; connecting to `in.0` then `in.1` gives `slot_count == 2`; connecting to `in.3` throws `error::out_of_range`.
   - `test_auto_shrink_renumbers`: three wires into `in.0..2`; disconnect `in.1`: `slot_count == 2` and the wire formerly on `in.2` is now on `in.1`.
   - `test_group_slots_move_together`: `fake_scene` with `add_slot("layer")` twice: ports `layer.0.video`, `layer.0.audio`, `layer.1.video`, `layer.1.audio` exist; `remove_slot(layer, 0)` drops both wires of slot 0 and renumbers slot 1's wires and its slot settings to slot 0.
@@ -265,31 +268,37 @@ else (model, type checking, cycles, file format) is shared.
 - [ ] **Step 4: Run** again. Expected: PASS.
 - [ ] **Step 5: Commit** `libknurbs: Compile graphs into plans`.
 
-### Task 5: Compiler part 2: format resolution and conversion insertion
+### Task 5: Compiler part 2: format resolution and mismatch diagnostics
+
+Conversions are explicit nodes, inserted automatically into the graph but
+never hidden (Xaymar, 2026-12-05): the compiler only checks formats; the graph
+inserts convert nodes as ordinary nodes.
 
 **Files:**
-- Modify: `libknurbs/source/graph/compiler.cpp`, `libknurbs/include/knurbs/graph/compiler.hpp`, `libknurbs/include/knurbs/graph/plan.hpp`
+- Modify: `libknurbs/source/graph/compiler.cpp`, `libknurbs/include/knurbs/graph/plan.hpp`
 - Test: `libknurbs/tests/test_graph_formats.cpp`
 
 **Interfaces:**
 - Consumes: Task 4.
 - Produces:
-  - `class conversion_provider : public object { public: virtual ref<node_type> conversion(const format& from, const format& to) const = 0; };` Returns an empty ref when it can't convert. Passed as `compile_options::conversions` (`ref<conversion_provider>`; empty means "no conversions possible").
-  - `struct wire_info { endpoint from; endpoint to; ref<format> fmt; bool converted; };` and `plan::wires() const -> std::vector<wire_info>` (the compiled view: a converted wire shows up as two wires through the inserted node, `converted == true`).
+  - `struct wire_info { endpoint from; endpoint to; ref<format> fmt; };` and `plan::wires() const -> std::vector<wire_info>`.
   - `plan::output_format(const endpoint&) const -> ref<format>`.
-  - Inserted conversion nodes get IDs from a range that the graph never uses (top bit set), are created per consumer input (spec: "on the consumer's side"; two consumers wanting the same conversion still get one inserted node each), and keep their instance across recompiles while the same consumer input still needs the same conversion.
-  - Rules: formats propagate in `order()`. For each input, the compiler calls `wanted_format(input, offered)`; when the result is not `equals` to `offered`, it asks the provider; no conversion means the consumer is disabled with the diagnostic `"no conversion from <describe> to <describe>"`. A format whose `type()` differs from the output port's type is a plugin bug: the producer is disabled.
+  - `struct format_mismatch { endpoint input; ref<format> offered; ref<format> wanted; };` and `plan::mismatches() const -> std::vector<format_mismatch>`.
+  - `std::vector<node_id> graph::insert_conversions(const plan&);` (in `graph.hpp`) For each mismatch whose input is still wired as compiled, asks the domain's converter for the input's type; when it returns settings, inserts that convert node on the wire (`auto-inserted` = true), in one edit. Mismatches without a converter (or with empty settings) are left alone and stay disabled. The caller compiles again afterwards; a second pass that inserts nothing new ends the loop. The executor's `recompile_needed` path (Task 11) runs the same compile → insert → compile sequence, so runtime format changes are fixed the same way.
+  - Rules: formats propagate in `order()`. For each connected input, the compiler calls `wanted_format(input, offered)`; when the result is not `equals` to `offered`, the consumer is disabled with the diagnostic `"format mismatch on <port>: <describe offered> vs <describe wanted>"` and the mismatch is listed. Disabling propagates downstream as in Task 4. A format whose `type()` differs from the output port's type is a plugin bug: the producer is disabled with `"reported format of type <a> on a <b> port"`.
 
-- [ ] **Step 1: Write the failing tests** in `test_graph_formats.cpp` (a fake provider converts `rgba`↔`hdr` and counts calls; fakes report the format named in settings):
+- [ ] **Step 1: Write the failing tests** in `test_graph_formats.cpp` (fakes report the format named in settings and want the format named in setting `wants`, default "same as offered"):
   - `test_formats_propagate`: `plan.output_format(add.out)` is the source's format.
-  - `test_conversion_inserted_on_consumer_side`: source `rgba` → sink wanting `hdr`; `wires()` has source → conversion → sink, with the middle node's ID having the top bit set; the source's own output format is still `rgba`.
-  - `test_two_consumers_two_conversions`: one source, two `hdr` sinks: two conversion nodes; one `rgba` sink beside them gets none.
-  - `test_no_conversion_disables_consumer`: provider returns empty; sink is disabled with the diagnostic text above; the source is not.
-  - `test_conversion_instance_survives_recompile`.
+  - `test_mismatch_disables_consumer`: source `rgba` → sink wanting `hdr`: the sink is disabled with the diagnostic text above, `mismatches()` holds one entry with both formats, the source is not disabled, and no node was added (`order()` holds exactly the graph's nodes).
+  - `test_explicit_convert_node_fixes_mismatch`: a fake convert node (`rgba` in, `hdr` out) between them: nothing disabled, `mismatches()` empty.
+  - `test_insert_conversions`: with a fake converter set for the type, `insert_conversions(plan)` returns one node, the graph now holds `source → convert(auto-inserted) → sink`, and compiling again gives no mismatches; a second `insert_conversions` on the new plan returns nothing.
+  - `test_insert_conversions_without_converter`: no converter set: nothing inserted, sink stays disabled.
+  - `test_insert_conversions_stale_plan`: the mismatched wire was disconnected after the compile: nothing inserted.
+  - `test_wrong_reported_type_disables_producer`: a fake on a `video-gpu` port reporting a `video-cpu` format is disabled.
 - [ ] **Step 2: Run** `ctest -R test_graph_formats`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** again. Expected: PASS.
-- [ ] **Step 5: Commit** `libknurbs: Resolve wire formats and insert conversions`.
+- [ ] **Step 5: Commit** `libknurbs: Resolve wire formats and insert conversion nodes`.
 
 ### Task 6: Subgraphs: repeat groups and the index node
 
@@ -302,7 +311,7 @@ else (model, type checking, cycles, file format) is shared.
 - Consumes: Tasks 3 to 5; the graph file format of Task 12 is not needed yet (the subgraph is held as `data`, the same shape Task 12 will write, see below).
 - Produces:
   - Core node type `com.xaymar.knurbs.graph.repeat`. Settings: `count` (int), `graph` (object: `nodes`, `wires` arrays as in Task 12), `inputs`, `outputs`, `carried`, `collect` (arrays of objects `{ "name", "node", "port", "type" }`; `carried` entries have `"input-node"`, `"input-port"`, `"output-node"`, `"output-port"`). Its ports: one input per `inputs` and `carried` entry, one output per `outputs` and `carried` entry, and one `video-list` output per `collect` entry.
-  - Core node type `com.xaymar.knurbs.graph.index`: input `list` (`video-list`), output `out` (`video`). Settings: `index` (int, default 0), `mode` (`"absolute"`, `"iteration"`, `"reverse-iteration"`). In `iteration` mode the index is `repeat-iteration + index`; in `reverse-iteration` it is `repeat-count - 1 - repeat-iteration + index`.
+  - Core node type `com.xaymar.knurbs.graph.index`: input `list` (`video-list`), output `out` (`video-gpu`). Settings: `index` (int, default 0), `mode` (`"absolute"`, `"iteration"`, `"reverse-iteration"`). In `iteration` mode the index is `repeat-iteration + index`; in `reverse-iteration` it is `repeat-count - 1 - repeat-iteration + index`.
   - Expansion (internal, `expand_subgraphs(...)`): before validation, the compiler unrolls every repeat node into `count` copies of its subgraph. Iteration `i`'s carried outputs feed iteration `i+1`'s carried inputs; iteration 0 takes the repeat node's carried inputs; the last iteration's carried outputs are the repeat node's carried outputs. Each copied node's settings get the reserved keys `repeat-iteration` and `repeat-count` (innermost group wins). Collected outputs become one internal collect node producing a `value_list` in iteration order. Expanded node IDs are derived deterministically from `(repeat node id, iteration, inner node id)` so instances survive recompiles.
   - Limits: `count < 1` or `count > compile_options::max_repeat_count`, or more than `max_steps` nodes after expansion, throw `error::invalid_argument` naming the repeat node. Nested repeat groups multiply.
 
@@ -313,7 +322,7 @@ else (model, type checking, cycles, file format) is shared.
   - `test_repeat_ids_stable`: two compiles of the same graph give the same expanded IDs, and instances are reused.
   - `test_repeat_settings_keys`: a fake inside sees `repeat-iteration` 0..3 and `repeat-count` 4.
 - [ ] **Step 2: Run** `ctest -R test_graph_repeat`. Expected: FAIL.
-- [ ] **Step 3: Implement.** Expanded IDs: a 64-bit hash (FNV-1a over the three numbers) with the second-highest bit set, separate from conversion IDs; a collision with an existing ID throws `error::unknown` (tested only by review).
+- [ ] **Step 3: Implement.** Expanded IDs: a 64-bit hash (FNV-1a over the three numbers) with the top bit set; a collision with an existing ID throws `error::unknown` (tested only by review).
 - [ ] **Step 4: Run** again. Expected: PASS.
 - [ ] **Step 5: Commit** `libknurbs: Expand repeat groups in the graph compiler`.
 
@@ -461,8 +470,8 @@ else (model, type checking, cycles, file format) is shared.
   "format": 1,
   "id": "com.example.bloom", "name": "Bloom", "author": "…", "version": 3,
   "domain": "com.xaymar.knurbs.graph.pipeline",
-  "inputs":  [{ "name": "in",  "type": "video", "node": 1, "port": "in"  }],
-  "outputs": [{ "name": "out", "type": "video", "node": 4, "port": "out" }],
+  "inputs":  [{ "name": "in",  "type": "video-gpu", "node": 1, "port": "in"  }],
+  "outputs": [{ "name": "out", "type": "video-gpu", "node": 4, "port": "out" }],
   "parameters": [{ "name": "radius", "node": 2, "key": "radius" }],
   "nodes": [{ "id": 1, "type": "com.xaymar.knurbs.filter.blur", "type-version": 2, "settings": { },
              "slots": [{ "group": "layer", "settings": [{ }, { }] }] }],
@@ -529,7 +538,6 @@ else (model, type checking, cycles, file format) is shared.
 ## Left out of this plan on purpose
 
 Covered by later plans, per the spec's build order: the GPU lane, shader
-graphs and the SPIR-V cache, real formats (layer 5), conversion nodes for
-real formats, the audio lane, scene, transition, canvas, mixer and display
+graphs and the SPIR-V cache, real formats (layer 5), the upload, download and convert nodes, the audio lane, scene, transition, canvas, mixer and display
 sink nodes, async source buffering, encoder and output nodes, the C API for
 `knurbs::graph`, and both editors in knurbs-frontend.

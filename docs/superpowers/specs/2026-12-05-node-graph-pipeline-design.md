@@ -41,8 +41,9 @@ on top.
 - Every node is evaluated at most once per tick, however many consumers it
   has. Results are shared, reference-counted frames.
 - Every wire has one known format, fixed when the graph is compiled. A
-  consumer never changes how its inputs render; where formats differ, the core
-  inserts a visible conversion on the consumer's side.
+  consumer never changes how its inputs render. Every conversion, whether
+  between formats or between CPU and GPU memory, is an explicit node in the
+  graph (Xaymar, 2026-12-05). Nothing is converted behind the user's back.
 - Loops (a bounded number of repeated passes), multiple inputs per node and
   fan-out (one output feeding any number of inputs) are ordinary graph
   features, so blur, bloom and source copies need no plugin.
@@ -87,7 +88,8 @@ on top.
 Everything in the C++ core design still holds: C++23, the `knurbs::`
 namespaces used like directories, intrusive `ref<T>`, exceptions in C++ and
 result codes in C, the Vulkan-only RHI, and frames that carry complete
-metadata with all conversion done by the core. In particular:
+metadata with all conversion done by the core (here: by core conversion node
+types that sit visibly in the graph). In particular:
 
 - **Plugins will run out of process** through datapath (about 80 µs per round
   trip, 64 KiB per message, bulk data as exported handles). Node interfaces
@@ -133,8 +135,12 @@ Chosen by Xaymar: **1** (2026-12-05).
   number of inputs (scene, mixer) declare a *port list* that grows as wires
   are attached.
 - **Wire types:**
-  - `video`: a reference-counted GPU frame plus its full format descriptor.
-  - `video-list`: an ordered list of video frames (see Loops).
+  - `video-gpu`: a reference-counted GPU frame plus its full format
+    descriptor.
+  - `video-cpu`: a reference-counted frame in system memory (software
+    decoders, some capture APIs, software encoders), with the same
+    descriptor.
+  - `video-list`: an ordered list of GPU video frames (see Loops).
   - `audio`: a block of planar float samples on the core audio clock, with
     channel layout and sample rate.
   - `packets`: encoded packets plus codec parameters (encoder to output).
@@ -143,11 +149,49 @@ Chosen by Xaymar: **1** (2026-12-05).
 - **Published output:** any output port can be published under a name. Published
   video outputs are what the scene editor calls *sources*.
 
+### Explicit conversions
+
+Some nodes produce or need video in system memory, others on the GPU, and
+formats differ between nodes. Every such transition is explicit (Xaymar,
+2026-12-05):
+
+- `video-cpu` and `video-gpu` are different types, so a CPU output can't be
+  wired into a GPU input. An **upload** node turns `video-cpu` into
+  `video-gpu`, and a **download** node turns `video-gpu` into `video-cpu`
+  (with settings such as asynchronous readback at one frame of latency).
+- A **convert** node changes a format: pixel format, bit depth, colour space,
+  transfer, range, alpha mode, size, or mip generation. There is one convert
+  node type per side (CPU and GPU), and the core implements both, so
+  conversion is still done the same way everywhere.
+- **They are inserted automatically, but never hidden** (Xaymar, 2026-12-05).
+  When the user connects incompatible ports, the graph itself inserts the
+  upload, download or convert node as an ordinary node on that wire, where
+  the user sees it and can change or remove it. This happens in the core's
+  graph model, not in the editor, so every frontend and every loaded file
+  behaves the same. Type mismatches (CPU against GPU) are fixed at connect
+  time. Format mismatches are only known once formats are resolved, so after a
+  compile the graph inserts a convert node for each mismatch it reports and
+  compiles again. A runtime format change that creates a new mismatch is
+  handled the same way.
+- The compiler itself never inserts anything into the plan. A mismatch that
+  can't be fixed (no converter for that pair) disables the consumer, with a
+  diagnostic naming both formats.
+- Nodes that don't care where their video lives (a switch, a muxer, a
+  pass-through) type their ports with a type variable constrained to the
+  class `video`, which holds both types.
+- Adding a source to a scene in one step goes through the same insertion,
+  so the simple path stays simple and still shows what happens.
+- **Explicit doesn't mean slower.** When a GPU convert node feeds a GPU node
+  whose work is a shader pass, the compiler may fuse the conversion into that
+  pass (sampling and converting in one go). The node stays in the graph, and
+  the compiled view shows the fusion.
+
 ### One generic graph, several domains
 
 The node graph itself is generic (Xaymar, 2026-12-05). The pipeline graph, the
 shader graph and later the control graph are **domains** on top of one graph
-model. Each domain supplies its own port types (pipeline: `video`, `audio`,
+model. Each domain supplies its own port types (pipeline: `video-gpu`,
+`video-cpu`, `audio`,
 `packets`, ...; shader: `int`, `float`, `half`, vectors, textures, ...). The
 model, type checking, cycle checks and the file format exist once.
 
@@ -178,7 +222,7 @@ model, type checking, cycle checks and the file format exist once.
 | Monitoring | A monitoring sink node on any audio wire |
 | Encoder | A node with a video or audio input and a `packets` output |
 | Output (stream, recording) | A sink node with `packets` inputs |
-| Preview, projector | A display sink attached to any video wire |
+| Preview, projector | A display sink attached to any GPU video wire, through a convert node the frontend adds when the formats differ |
 
 ### The scene node
 
@@ -246,13 +290,15 @@ How the modes combine (my call):
 calls:
 
 - A scene composites in a **linear-light working space** at 16-bit float per
-  channel, with premultiplied alpha. Every input is converted into it on the
-  way in (by the inserted conversion nodes) and the output is encoded once on
-  the way out. Blend modes and opacity are defined in that space, so results
+  channel, with premultiplied alpha. Layer inputs take frames in that
+  working format, so each source reaches the scene through a convert node
+  (the scene editor adds it when the source is added). The output stays in
+  the working format, and a convert node in front of a canvas or encoder
+  encodes it once. Blend modes and opacity are defined in that space, so results
   don't depend on the input formats. SDR and HDR inputs mix correctly.
 - A scene has its own resolution and colour primaries (scene settings, the
   canvas's by default when it is created from a canvas). Consumers that need
-  another size or format get a conversion on their side, as everywhere else.
+  another size or format get it through a convert node on their side.
   A scene that has to look different on two canvases (landscape and portrait,
   say) is two scenes sharing the same published sources.
 
@@ -296,8 +342,8 @@ The compiler:
    formats, the formats it accepts and the format each output produces (for
    example "same as input", or "the canvas format"). Formats propagate from
    sources to sinks. Where an output's format doesn't match what a consumer
-   accepts, the compiler inserts a **conversion node** on the consumer's side.
-   Conversions are visible in the compiled view of the graph, so "how does
+   accepts, the consumer is disabled with a diagnostic (see Explicit
+   conversions). Every conversion is a node the user can see, so "how does
    this render?" always has an answer.
 3. **Expands loops** into a fixed sequence of passes (see Loops).
 4. **Fuses shader graphs** into GPU programs (see Shader graphs), using cached
@@ -401,7 +447,7 @@ for what has to be bound, and the compiler satisfies them (Xaymar,
 
 - **Textures only come in through ports.** A shader graph never loads files
   or reaches into the core. Every texture it reads is an input port, bound
-  from a `video` wire in the pipeline graph. Loading an image, a LUT or a
+  from a `video-gpu` wire in the pipeline graph. Loading an image, a LUT or a
   noise texture is a pipeline node (*image file*, *LUT file*, *generated
   noise*), whose output is wired in like any other frame. This keeps a shader
   graph a pure function of its inputs, so it can be cached, shared and run
@@ -411,10 +457,10 @@ for what has to be bound, and the compiler satisfies them (Xaymar,
   float is needed), whether it needs alpha, a colour space (linear light,
   which is the default, or "as is" for data such as depth or motion), mip
   levels, and sampler state (filtering, wrap mode). The compiler binds the
-  incoming frame directly when it already meets them, and otherwise inserts a
-  conversion (format, colour space, mip generation) on that port. Inside the
-  graph, colour samples are always linear, premultiplied floats, whatever the
-  real format is.
+  incoming frame when it meets them. When it doesn't, the shader graph node is
+  disabled until a convert node in front of that port (which
+  the graph inserts automatically) fixes it. The compiler may fuse that
+  convert node into the shader pass.
 - **Output requirements.** Each output port declares how its size and format
   are chosen: the same as a named input, a scale of it (for downsampling in a
   repeat group), a fixed size, or a parameter, plus a format class (colour,
@@ -547,8 +593,8 @@ The frontend design (Qt Widgets, Qt Advanced Docking System) gains two
 editors (Xaymar, 2026-12-05):
 
 - **Graph editor:** shows the root graph, templates and shader graphs. Wires
-  show their resolved format, and a toggle shows the compiled view with
-  inserted conversions. Any wire can be inspected with a thumbnail or a
+  show their resolved format, automatically inserted conversion nodes are
+  marked as such, and a toggle shows the compiled view with fused passes. Any wire can be inspected with a thumbnail or a
   meter. Publishing an output gives it the name that scenes use.
 - **Scene editor:** the familiar preview plus layer list. It edits one scene
   node: which published sources it composites, with position, scale, crop,
@@ -578,7 +624,8 @@ nodes using the table above.
   6. **Graph runtime:** graph model, compiler, plan, executor, CPU lane,
      repeat groups, feedback and templates, tested with fake CPU nodes.
   7. **GPU and audio lanes:** the GPU lane with per-queue submit threads,
-     shader graphs and the SPIR-V cache, conversion nodes, the scene,
+     shader graphs and the SPIR-V cache, upload, download and convert nodes,
+     the scene,
      transition, canvas and display sink nodes; the audio lane with the mixer
      and monitoring nodes.
   8. **Encoding and outputs as nodes:** encoder and output node types (with the
@@ -603,7 +650,7 @@ follow after v1.
 
 ### Testing
 
-- **Compiler:** format resolution, conversion insertion, cycle detection,
+- **Compiler:** format resolution and mismatch diagnostics, cycle detection,
   repeat group expansion and rate assignment, all on fake node types without a
   GPU.
 - **Executor:** every node runs at most once per tick (counted by fake nodes),
@@ -633,6 +680,12 @@ follow after v1.
 - Audio follows scenes: scene and transition nodes carry audio (2026-12-05).
 - Graphs reference templates by ID and version instead of copying them
   (2026-12-05).
+- One generic node graph with domains; single or variadic ports; linked ports
+  that grow and shrink together; same-type-only ports (2026-12-05).
+- CPU and GPU video are explicit separate types with upload and download
+  nodes, and format conversions are explicit nodes too. They are inserted
+  automatically when incompatible nodes are connected, but never hidden
+  (2026-12-05).
 - Knurbs is a 3D engine rendering at arbitrary frame rates, with proper scene
   trees and a node graph on top (2026-12-05).
 - Scripting uses Luau, shipped after v1 as a bundled plugin (2026-12-05).
@@ -647,7 +700,7 @@ follow after v1.
 
 ## My calls (open to correction)
 
-- Each consumer gets its conversion on its own side; upstream never changes.
+- Convert nodes may be fused into the next shader pass by the compiler.
 - Nodes run at the rate of their fastest downstream clock; slower consumers
   take the newest earlier result.
 - Repeat groups with a compile-time count, a `video-list` wire type and an
