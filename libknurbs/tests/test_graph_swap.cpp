@@ -57,10 +57,11 @@ namespace {
 			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<lifetime> l) : fake_instance(std::move(s)), life_(std::move(l)) {}
 			~instance() override
 			{
-				++life_->destroyed;
+				// Where first: a test that sees `destroyed` then reads `destroyed_on_queue`.
 				if (life_->queue->on_queue_thread()) {
 					++life_->destroyed_on_queue;
 				}
+				++life_->destroyed;
 			}
 			format_map output_formats(const format_map&, const data& settings) override
 			{
@@ -68,10 +69,10 @@ namespace {
 			}
 			void deactivate() override
 			{
-				++life_->deactivated;
 				if (life_->queue->on_queue_thread()) {
 					++life_->deactivated_on_queue;
 				}
+				++life_->deactivated;
 				if (life_->on_deactivate) {
 					life_->on_deactivate();
 				}
