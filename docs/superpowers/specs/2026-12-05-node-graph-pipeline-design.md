@@ -29,6 +29,10 @@ The reasons, in Xaymar's words and examples:
 - **Graphs are shareable**, like templates, so "plugins" can be made of graph
   nodes alone and run in the node graph.
 
+In short, in Xaymar's words (2026-12-05): Knurbs needs a 3D "game" engine that
+can render at arbitrary frame rates, with proper scene trees, and a node graph
+on top.
+
 ## Goals
 
 - One graph runtime in libknurbs that is the whole media pipeline: capture,
@@ -197,9 +201,13 @@ How the modes combine (my call):
   activity: its source and everything upstream of it don't run that tick, and
   its audio is gated the same way as for a hidden layer. Culling is per tick and
   costs no recompile.
+- **Scene trees** (Xaymar, 2026-12-05): scene objects form a proper tree.
+  Groups have their own transforms, and children inherit them. Culling, depth
+  sorting and activity work on the tree. Groups are part of the first version,
+  because nested transforms are hard to add to a flat list later.
 - **The proposed path to a full 3D scene builder** (open for Xaymar): later
-  object kinds are meshes (loaded by a pipeline node, like images), lights,
-  groups with their own transforms (a scene hierarchy), and extra cameras.
+  object kinds are meshes (loaded by a pipeline node, like images), lights
+  and extra cameras.
   Materials are shader graphs whose inputs include the surface attributes, so a
   material uses the same editor, the same requirements and the same cache as a
   filter. A layer is then simply a quad with a built-in material that shows
