@@ -494,11 +494,11 @@ static void test_export_packs_non_bundled(void**)
 	// Importing installs them, and what comes out of a file works.
 	auto fresh = template_library::create(f.c);
 	auto text  = data::from_json(collection->to_json());
-	import_collection(*text, *fresh);
+	import_collection(*text, *fresh, {"com.example.bundled"});
 	assert_int_equal(fresh->list().size(), 2);
 	assert_true(fresh->find("com.example.helper", 1).get() != nullptr);
 	assert_true(fresh->find("com.example.bundled", 1).get() == nullptr);
-	import_collection(*text, *fresh); // again: replaced, not doubled
+	import_collection(*text, *fresh, {"com.example.bundled"}); // again: the same files, nothing changes
 	assert_int_equal(fresh->list().size(), 2);
 }
 
@@ -582,6 +582,61 @@ static void test_template_failures_disable_node(void**)
 	}
 }
 
+// Importing never changes what is installed: a bundled template is not taken from a collection, a template with the
+// ID and version of an installed one but other content is a conflict (and nothing of the collection is added), as is
+// a file that does not load. The library keeps copies of what it is given, and hands out copies when exporting.
+static void test_import_does_not_replace(void**)
+{
+	fixture f;
+	auto    installed = plus(f, "com.example.plus", 1, 1, 1);
+	auto    bundled   = plus(f, "com.example.bundled", 1, 1, 1);
+	f.lib->add(installed);
+	f.lib->add(bundled);
+	auto installed_json = f.lib->find("com.example.plus", 1)->to_json();
+	auto bundled_json   = f.lib->find("com.example.bundled", 1)->to_json();
+
+	auto collection_of = [](std::vector<ref<data>> files) {
+		auto c         = data::create();
+		auto templates = data_array::create();
+		for (auto& t : files) {
+			templates->push_back(t);
+		}
+		c->set_array("templates", templates);
+		return c;
+	};
+	auto fresh_one = plus(f, "com.example.fresh", 1, 1, 1);
+
+	// Same ID and version, other content: a conflict, and the fresh template of the same collection is not added.
+	auto hijack = plus(f, "com.example.plus", 1, 100, 100);
+	KNURBS_ASSERT_THROWS(import_collection(*collection_of({fresh_one, hijack}), *f.lib, {}), knurbs::error::already_exists);
+	assert_string_equal(f.lib->find("com.example.plus", 1)->to_json().c_str(), installed_json.c_str());
+	assert_null(f.lib->find("com.example.fresh", 1).get());
+
+	// A file that does not load (a node of another domain): nothing is added either.
+	auto broken = plus(f, "com.example.broken", 1, 1, 1);
+	broken->get_array("nodes")->at(0)->set_string("type", "com.example.fake.const");
+	KNURBS_ASSERT_THROWS(import_collection(*collection_of({fresh_one, broken}), *f.lib, {}), knurbs::error::invalid_argument);
+	assert_null(f.lib->find("com.example.fresh", 1).get());
+
+	// A bundled template is never taken from a collection, whatever it holds.
+	auto fake_bundled = plus(f, "com.example.bundled", 1, 7, 7);
+	import_collection(*collection_of({fresh_one, fake_bundled}), *f.lib, {"com.example.bundled"});
+	assert_string_equal(f.lib->find("com.example.bundled", 1)->to_json().c_str(), bundled_json.c_str());
+	assert_non_null(f.lib->find("com.example.fresh", 1).get());
+
+	// The same content again is no conflict.
+	import_collection(*collection_of({installed}), *f.lib, {});
+
+	// Copies: changing what was added, or an exported collection, leaves the library alone.
+	installed->set_string("name", "changed");
+	assert_string_equal(f.lib->find("com.example.plus", 1)->to_json().c_str(), installed_json.c_str());
+	node_id src, snk;
+	f.between(template_node_settings(*installed), src, snk);
+	auto collection = export_collection(*f.g->snapshot(), *f.lib, {});
+	collection->get_array("templates")->at(0)->set_string("name", "changed");
+	assert_string_equal(f.lib->find("com.example.plus", 1)->to_json().c_str(), installed_json.c_str());
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -598,6 +653,7 @@ int main()
 		cmocka_unit_test(test_nested_templates),
 		cmocka_unit_test(test_nested_template_cycle_rejected),
 		cmocka_unit_test(test_template_failures_disable_node),
+		cmocka_unit_test(test_import_does_not_replace),
 		cmocka_unit_test(test_template_with_repeat_inside),
 		cmocka_unit_test(test_steps_limit_counts_templates),
 		cmocka_unit_test(test_export_packs_non_bundled),

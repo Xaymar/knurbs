@@ -74,21 +74,68 @@ namespace knurbs::graph {
 				}
 			}
 
+			// A copy of `file`, checked to be a template file; throws like add().
+			static entry make_entry(const data& file)
+			{
+				entry e;
+				e.file   = file.clone();
+				e.header = read_header(*e.file);
+				if (e.header.id.empty()) {
+					throw error::invalid_argument("graph file has no template ID");
+				}
+				e.signature = knurbs::graph::signature(e.header);
+				return e;
+			}
+
 			void add(ref<data> file)
 			{
 				if (!file) {
 					throw error::invalid_argument("template file is empty");
 				}
-				entry e;
-				e.header = read_header(*file);
-				if (e.header.id.empty()) {
-					throw error::invalid_argument("graph file has no template ID");
-				}
-				e.signature = knurbs::graph::signature(e.header);
-				e.file      = std::move(file);
+				entry           e = make_entry(*file);
 				std::lock_guard guard(mutex_);
-				auto key = std::pair{e.header.id, e.header.version};
+				auto            key = std::pair{e.header.id, e.header.version};
 				entries_.insert_or_assign(std::move(key), std::move(e));
+			}
+
+			void import(const std::vector<ref<data>>& files, const std::vector<std::string>& bundled_ids)
+			{
+				// Everything is checked before anything is added: the files, and that none of them would replace an
+				// installed template with other content.
+				std::vector<entry> fresh;
+				for (auto& file : files) {
+					entry e = make_entry(*file);
+					if (std::ranges::find(bundled_ids, e.header.id) != bundled_ids.end()) {
+						continue; // the application's own
+					}
+					open(*e.file); // loads, as a compile will
+					fresh.push_back(std::move(e));
+				}
+				auto conflict = [](const entry& e) {
+					return error::already_exists("template " + e.header.id + " version " + std::to_string(e.header.version)
+						+ " is installed with other content");
+				};
+				for (std::size_t i = 0; i < fresh.size(); ++i) {
+					for (std::size_t j = 0; j < i; ++j) {
+						if (fresh[j].header.id == fresh[i].header.id && fresh[j].header.version == fresh[i].header.version
+							&& fresh[j].file->to_json() != fresh[i].file->to_json()) {
+							throw conflict(fresh[i]);
+						}
+					}
+				}
+				std::lock_guard guard(mutex_);
+				for (auto& e : fresh) {
+					auto it = entries_.find(std::pair{e.header.id, e.header.version});
+					if (it != entries_.end() && it->second.file->to_json() != e.file->to_json()) {
+						throw conflict(e);
+					}
+				}
+				for (auto& e : fresh) {
+					auto key = std::pair{e.header.id, e.header.version};
+					if (!entries_.contains(key)) {
+						entries_.emplace(std::move(key), std::move(e));
+					}
+				}
 			}
 
 			std::vector<template_header> list() const
@@ -436,7 +483,7 @@ namespace knurbs::graph {
 			if (!packed.insert({resolved.header.id, resolved.header.version}).second) {
 				return;
 			}
-			templates->push_back(resolved.file);
+			templates->push_back(resolved.file->clone()); // the library's own stays as it is
 			scan_nodes(*resolved.file, [&](const data& s) { pending.push_back(s.clone()); });
 		};
 		for (const node_record& n : snap.nodes()) {
@@ -460,11 +507,9 @@ namespace knurbs::graph {
 		return result;
 	}
 
-	void import_collection(const data& collection, template_library& library)
+	void import_collection(const data& collection, template_library& library, const std::vector<std::string>& bundled_ids)
 	{
-		for (auto& file : detail::read_array(collection, "templates", "collection")) {
-			library.add(file->clone());
-		}
+		static_cast<detail::template_library_impl&>(library).import(detail::read_array(collection, "templates", "collection"), bundled_ids);
 	}
 
 } // namespace knurbs::graph
