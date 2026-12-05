@@ -417,6 +417,8 @@ namespace knurbs::graph {
 					}
 				}
 			} using_nodes;
+			// Allocated first: a node entered is always one that the usage leaves again.
+			using_nodes.held.reserve(act.size());
 			for (auto& [id, a] : act) {
 				auto& state = p->nodes.at(id)->state;
 				state->enter(t);

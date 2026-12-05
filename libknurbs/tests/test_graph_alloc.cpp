@@ -66,6 +66,8 @@ namespace {
 	constexpr const char* source_id         = "com.example.fake.source";
 	constexpr const char* sink_id           = "com.example.fake.sink";
 	constexpr const char* previous_frame_id = "com.xaymar.knurbs.graph.previous-frame";
+	constexpr const char* mix_id            = "com.example.fake.mix";
+	constexpr const char* switch_id         = "com.example.fake.switch";
 
 	struct fixture {
 		ref<core>           c = core::create(core::options{"config", "cache"});
@@ -148,10 +150,60 @@ static void test_failed_allocation_leaves_no_claimed_result(void**)
 #endif
 }
 
+// source -> switch a, mix (no inputs) -> switch b, switch -> sink. Whatever allocation of a tick fails, the source is
+// not counted as in use afterwards: once the switch picks b, it idles and is deactivated.
+static void test_failed_allocation_leaves_no_user(void**)
+{
+#if KNURBS_TEST_ALLOC_FAILURES
+	for (std::int64_t n = 1;; ++n) {
+		fixture f;
+		auto    src  = f.g->add_node(source_id, data::create());
+		auto    mix  = f.g->add_node(mix_id, data::create());
+		auto    pick = data::create();
+		pick->set_string("pick", "a");
+		auto sw  = f.g->add_node(switch_id, pick);
+		auto snk = f.g->add_node(sink_id, data::create());
+		f.g->connect({src, "out"}, {sw, "a"});
+		f.g->connect({mix, "out"}, {sw, "b"});
+		f.g->connect({sw, "out"}, {snk, "in"});
+		f.compile_now();
+		f.exec->tick(snk, at(0));
+
+		failed_once    = false;
+		fail_countdown = n;
+		try {
+			f.exec->tick(snk, at(1));
+		} catch (const std::bad_alloc&) {
+		}
+		fail_countdown = 0;
+		if (!failed_once) {
+			break;
+		}
+
+		pick = data::create();
+		pick->set_string("pick", "b");
+		f.g->set_settings(sw, pick);
+		f.compile_now();
+		for (std::int64_t k = 60; k < 66; ++k) {
+			f.exec->tick(snk, at(k));
+		}
+		bool failed = false;
+		for (auto& d : f.exec->disabled()) {
+			failed = failed || d.node == src;
+		}
+		auto& stats = *dynamic_cast<fakes_detail::fake_type&>(*f.c->registry().find(source_id)).stats;
+		if (!failed && stats.activate.load() != stats.deactivate.load()) {
+			fail_msg("the source stayed in use after allocation %lld of a tick failed", static_cast<long long>(n));
+		}
+	}
+#endif
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_failed_allocation_leaves_no_claimed_result),
+		cmocka_unit_test(test_failed_allocation_leaves_no_user),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
