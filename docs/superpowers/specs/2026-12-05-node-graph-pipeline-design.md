@@ -153,7 +153,8 @@ Chosen by Xaymar: **1** (2026-12-05).
 
 Some nodes produce or need video in system memory, others on the GPU, and
 formats differ between nodes. Every such transition is explicit (Xaymar,
-2026-12-05):
+2026-12-05), because a hidden cost turns into user complaints about why
+Knurbs isn't fast:
 
 - `video-cpu` and `video-gpu` are different types, so a CPU output can't be
   wired into a GPU input. An **upload** node turns `video-cpu` into
