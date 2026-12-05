@@ -65,7 +65,7 @@ static void test_pipeline_domain_types(void**)
 	auto c = core::create(test_options());
 	auto d = pipeline_domain(*c);
 	assert_true(d->id() == "com.xaymar.knurbs.graph.pipeline");
-	for (auto t : {"video-gpu", "video-cpu", "video-list", "audio", "packets", "control"}) {
+	for (auto t : {"video-gpu", "video-cpu", "audio", "packets", "control"}) {
 		assert_true(d->has_type(t));
 		assert_true(d->in_class(t, "any"));
 	}
@@ -73,7 +73,8 @@ static void test_pipeline_domain_types(void**)
 	assert_true(d->in_class("video-gpu", "video"));
 	assert_true(d->in_class("video-cpu", "video"));
 	assert_false(d->in_class("audio", "video"));
-	assert_false(d->in_class("video-list", "video"));
+	assert_false(d->has_type("video-list"));
+	assert_false(d->in_class("list.video-gpu", "video"));
 	assert_ptr_equal(pipeline_domain(*c).get(), d.get());
 	assert_ptr_equal(c->graph_domains().find("com.xaymar.knurbs.graph.pipeline").get(), d.get());
 }

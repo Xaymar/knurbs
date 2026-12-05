@@ -50,9 +50,11 @@ namespace knurbs::graph {
 
 		std::string_view id() const noexcept;
 
-		// Adds a port type. Type IDs and class names are valid keys (naming::is_valid_key), else
-		// error::invalid_argument; every type is also in the class "any". Throws error::already_exists for a type
-		// that is already there, and error::unsupported once a graph uses the domain.
+		// Adds a port type, and its list type list_type(type_id) (in the classes "list" and "any" only). Type IDs and
+		// class names are valid keys (naming::is_valid_key), else error::invalid_argument; every type is also in the
+		// class "any". A list type ("list.<element>") can't be added and the class "list" can't be given
+		// (error::invalid_argument): list types are only made here, so there are no lists of lists. Throws
+		// error::already_exists for a type that is already there, and error::unsupported once a graph uses the domain.
 		void add_type(std::string_view type_id, std::initializer_list<std::string_view> classes = {});
 		bool has_type(std::string_view type_id) const;
 		// True when the type is in the class (every known type is in "any"); false for an unknown type.
@@ -62,7 +64,8 @@ namespace knurbs::graph {
 		//
 		// Registers the node type that converts `from_type` to `to_type` (a node with one input `in` of `from_type`
 		// and one output `out` of `to_type`). Both types must be known (error::invalid_argument) and the node type ID
-		// a valid type ID. Replaces an earlier bridge for the pair.
+		// a valid type ID, and neither type a list type: lists are never bridged. Replaces an earlier bridge for the
+		// pair.
 		void                       set_bridge(std::string_view from_type, std::string_view to_type, std::string_view node_type_id);
 		std::optional<std::string> bridge(std::string_view from, std::string_view to) const;
 		// Sets the converter between formats of `type`, a known type. Replaces an earlier one.
@@ -87,7 +90,7 @@ namespace knurbs::graph {
 	};
 
 	// The pipeline domain, registered when the core is created: the types video-gpu and video-cpu (both in the class
-	// "video"), video-list, audio, packets and control.
+	// "video"), audio, packets and control, and the list type of each (list.video-gpu, ...).
 	KNURBS_API ref<domain> pipeline_domain(core& c);
 
 } // namespace knurbs::graph

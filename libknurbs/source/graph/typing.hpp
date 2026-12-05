@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -10,8 +11,11 @@
 // Type variables: unification on connect, unbinding once no wire uses a variable.
 namespace knurbs::graph::detail {
 
+	using bound_map = std::map<std::string, std::string, std::less<>>;
+
 	// The fixed type, the bound type of the variable, or empty while the variable is unbound (and for the ports of a
-	// missing node).
+	// missing node); for a list port (type_expr::list) the list type of that.
+	std::optional<std::string> resolved_type(const bound_map& bound, const type_expr& t);
 	std::optional<std::string> resolved_type(const node_state& n, const type_expr& t);
 
 	// The classes a variable of `n` must stay within: the constraints of every port that uses it.
@@ -29,8 +33,9 @@ namespace knurbs::graph::detail {
 	};
 
 	// Checks a wire from a port of `out_type` on `out_node` to one of `in_type` on `in_node`, without changing
-	// anything. Throws error::invalid_argument for a mismatch without a bridge, a type outside a variable's class or
-	// two unbound variables.
+	// anything. Throws error::invalid_argument for a mismatch without a bridge (lists are never bridged), a type
+	// outside a variable's class, a list type the domain does not have (a list of lists), a list bound to a variable
+	// that a list port of its node uses, or two unbound variables.
 	unify_plan unify(const domain& d, const node_state& out_node, const type_expr& out_type, const node_state& in_node,
 		const type_expr& in_type);
 

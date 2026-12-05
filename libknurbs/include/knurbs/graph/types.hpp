@@ -20,11 +20,21 @@ namespace knurbs::graph {
 
 	// The type of a port: exactly one of `type` (a fixed port type ID) or `variable` (a type variable name local to
 	// the node, such as "t") is set. `constraint` is the class name the variable must stay within; empty means "any".
+	// With `list` set the port is a list of that type: `type_expr{{}, "t", "video", true}` is a list of t, t being a
+	// video type (the constraint is on the element), and its type is list_type(<t's type>). A fixed list type can also
+	// be given as it is (`type_expr{"list.audio", {}, {}}`). Lists of lists do not exist.
 	struct type_expr {
 		std::string type;
 		std::string variable;
 		std::string constraint;
+		bool        list = false;
 	};
+
+	// The ID of the list type of the element type `element`: "list.<element>". Every domain has one for each of its
+	// other types (see domain::add_type).
+	KNURBS_API std::string list_type(std::string_view element);
+	// The element type of `type` when it is a list type ("list.<element>", with a non-empty element), else empty.
+	KNURBS_API std::optional<std::string> list_element(std::string_view type);
 
 	enum class arity : std::uint8_t {
 		single,
@@ -79,15 +89,16 @@ namespace knurbs::graph {
 		virtual std::string      describe() const = 0;
 	};
 
-	// The format of a list (a video-list port): the formats of its items, in order. An item may have none (an empty
-	// ref). Two list formats are equal when their types are and their items are, one by one. Immutable.
+	// The format of a list (a port of a list type): the formats of its items, in order, so its length too. An item may
+	// have none (an empty ref). Two list formats are equal when their types are and their items are, one by one.
+	// Immutable.
 	class KNURBS_API list_format : public format {
 		// Only created by create().
 		list_format() noexcept = default;
 		friend class detail::list_format_impl;
 
 		public:
-		// `type` is the port type of the list (such as video-list).
+		// `type` is the port type of the list (such as list.video-gpu).
 		static ref<list_format> create(std::string type, std::vector<ref<format>> items);
 
 		const std::vector<ref<format>>& items() const noexcept;

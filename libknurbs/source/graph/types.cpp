@@ -237,6 +237,23 @@ namespace knurbs::graph {
 
 	} // namespace detail
 
+	namespace {
+		constexpr std::string_view list_prefix = "list.";
+	}
+
+	std::string list_type(std::string_view element)
+	{
+		return std::string(list_prefix) + std::string(element);
+	}
+
+	std::optional<std::string> list_element(std::string_view type)
+	{
+		if (!type.starts_with(list_prefix) || type.size() == list_prefix.size()) {
+			return std::nullopt;
+		}
+		return std::string(type.substr(list_prefix.size()));
+	}
+
 	ref<list_format> list_format::create(std::string type, std::vector<ref<format>> items)
 	{
 		return make<detail::list_format_impl>(std::move(type), std::move(items));

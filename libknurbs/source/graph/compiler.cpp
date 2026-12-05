@@ -17,6 +17,7 @@
 #include "plan-impl.hpp"
 #include "subgraph.hpp"
 #include "templates-impl.hpp"
+#include "typing.hpp"
 
 namespace knurbs::graph {
 
@@ -245,11 +246,7 @@ namespace knurbs::graph {
 					} else {
 						std::string type;
 						if (d) {
-							if (!d->type.type.empty()) {
-								type = d->type.type;
-							} else if (auto bound = rec.bound_types.find(d->type.variable); bound != rec.bound_types.end()) {
-								type = bound->second;
-							}
+							type = detail::resolved_type(rec.bound_types, d->type).value_or(std::string());
 						}
 						ni.outputs.push_back({p.id, p.key, std::move(type)});
 					}
