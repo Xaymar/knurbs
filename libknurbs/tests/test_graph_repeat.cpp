@@ -30,7 +30,7 @@ namespace {
 	constexpr const char* sink_id     = "com.example.fake.sink";
 	constexpr const char* gpu_sink_id = "com.example.fake.gpu-sink";
 	constexpr const char* repeat_id   = "com.xaymar.knurbs.graph.repeat";
-	constexpr const char* index_id    = "com.xaymar.knurbs.graph.index";
+	constexpr const char* index_id    = "com.xaymar.knurbs.graph.get";
 	constexpr const char* probe_id    = "com.example.probe";
 
 	// A video-cpu `in` and `out` that remembers the repeat keys of its settings.
@@ -168,7 +168,7 @@ static void test_repeat_collect_and_index(void**)
 	auto    def = carried_chain(add, 4);
 	def.collect = {{"levels", add.out().id, "video-cpu"}};
 
-	// The items are video-cpu frames, so the index node's output is too (its type variable is bound by the sink).
+	// The items are video-cpu frames, so the get node's output is too (its type variable is bound by the list).
 	auto src  = f.node(source_id);
 	auto rep  = f.node(repeat_id, def.settings());
 	auto idx  = f.node(index_id);
@@ -190,12 +190,14 @@ static void test_repeat_collect_and_index(void**)
 	assert_true(has_wire(*p, idx, "out", sink, "in"));
 }
 
-static void test_index_modes(void**)
+static void test_get_modes(void**)
 {
 	fixture f;
 	auto    t = dynamic_cast<node_type*>(f.c->registry().find(index_id).get());
 	assert_non_null(t);
-	assert_true(t->domain() == fakes_detail::pipeline_id);
+	assert_true(t->domain().empty());
+	// get replaced index.
+	assert_null(f.c->registry().find("com.xaymar.knurbs.graph.index").get());
 
 	std::vector<value> items;
 	for (int v = 11; v <= 14; ++v) {
@@ -238,7 +240,7 @@ static void test_repeat_reverse_iteration_index(void**)
 	repeat_def up;
 	up.count  = 4;
 	up.graph  = graph_data({idx, gpu}, {{idx.out().id, gpu.in().id}});
-	up.inputs = {{"list", idx.in("list").id, "video-list"}};
+	up.inputs = {{"list", idx.in("list").id, "list.video-cpu"}};
 
 	auto src     = f.node(source_id);
 	auto first   = f.node(repeat_id, down.settings());
@@ -487,7 +489,7 @@ int main()
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_repeat_carried_chain),
 		cmocka_unit_test(test_repeat_collect_and_index),
-		cmocka_unit_test(test_index_modes),
+		cmocka_unit_test(test_get_modes),
 		cmocka_unit_test(test_repeat_reverse_iteration_index),
 		cmocka_unit_test(test_repeat_count_limits),
 		cmocka_unit_test(test_repeat_nested_steps_multiply),

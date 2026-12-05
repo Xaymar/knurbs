@@ -13,6 +13,9 @@
 
 namespace knurbs::graph::detail {
 
+	// The ID of the pipeline domain (see pipeline_domain()).
+	inline constexpr std::string_view pipeline_domain_id = "com.xaymar.knurbs.graph.pipeline";
+
 	class domain_impl final : public domain {
 		const std::string                                 id_;
 		std::atomic<bool>                                 frozen_{false};

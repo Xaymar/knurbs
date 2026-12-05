@@ -1,4 +1,8 @@
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "knurbs/core.hpp"
@@ -6,9 +10,12 @@
 #include "knurbs/error.hpp"
 #include "knurbs/graph/compiler.hpp"
 #include "knurbs/graph/domain.hpp"
+#include "knurbs/graph/executor.hpp"
+#include "knurbs/graph/file.hpp"
 #include "knurbs/graph/graph.hpp"
 
 #include "graph-fakes.hpp"
+#include "graph-repeat-helpers.hpp"
 #include "test.hpp"
 
 using knurbs::core;
@@ -23,6 +30,15 @@ namespace {
 	constexpr const char* unpack_id = "com.example.lists.unpack";
 	constexpr const char* wrap_id   = "com.example.lists.wrap";
 	constexpr const char* upload_id = "com.example.fake.upload";
+	constexpr const char* counter_id = "com.example.lists.counter";
+	constexpr const char* int_rec_id = "com.example.lists.int-record";
+	constexpr const char* ctl_rec_id = "com.example.lists.control-record";
+	constexpr const char* make_list  = "com.xaymar.knurbs.graph.make-list";
+	constexpr const char* get_id     = "com.xaymar.knurbs.graph.get";
+	constexpr const char* length_id  = "com.xaymar.knurbs.graph.length";
+	constexpr const char* concat_id  = "com.xaymar.knurbs.graph.concat";
+	constexpr const char* source_id  = "com.example.fake.source";
+	constexpr const char* sink_id    = "com.example.fake.sink";
 
 	// numbers domain: items of t (numeric, a variadic group) into `out`, a list of t. Reports the list format of its
 	// items' formats.
@@ -88,10 +104,96 @@ namespace {
 		}
 	};
 
+	// numbers domain: an int output `out` that counts up from the setting `add`, one per tick.
+	class counter final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			int next_ = 0;
+
+			public:
+			using fake_instance::fake_instance;
+			format_map output_formats(const format_map&, const data&) override
+			{
+				return {};
+			}
+			value_map process(process_context&) override
+			{
+				return {{"out", value{knurbs::make<fake_payload>(static_cast<int>(add_) + next_++), {}}}};
+			}
+		};
+
+		public:
+		counter() : fake_type(counter_id, fakes_detail::numbers_domain_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({}, {fakes_detail::port("out", "int")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
+	// A clock root (60 per second) that records what its input `in` (of the setting `type`) gets: the payload of a
+	// fake_payload, the int `value` of a data payload, -1 for the fallback value.
+	class recorder final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<std::vector<int>> seen_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::vector<int>> seen)
+				: fake_instance(std::move(s)), seen_(std::move(seen))
+			{}
+			format_map output_formats(const format_map&, const data&) override
+			{
+				return {};
+			}
+			value_map process(process_context& ctx) override
+			{
+				auto& v = ctx.inputs().at("in");
+				if (auto* p = dynamic_cast<fake_payload*>(v.payload.get())) {
+					seen_->push_back(p->value);
+				} else if (auto* d = dynamic_cast<data*>(v.payload.get())) {
+					seen_->push_back(static_cast<int>(d->get_int("value")));
+				} else {
+					seen_->push_back(-1);
+				}
+				return {};
+			}
+		};
+
+		std::string type_;
+
+		public:
+		std::shared_ptr<std::vector<int>> seen = std::make_shared<std::vector<int>>();
+
+		recorder(const char* id, const char* domain, std::string type) : fake_type(id, domain), type_(std::move(type)) {}
+		node_flags flags() const noexcept override
+		{
+			return node_flags::clock_root;
+		}
+		std::optional<rate> clock_rate(const data&) const override
+		{
+			return rate{60, 1};
+		}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({fakes_detail::port("in", type_)}, {})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, seen);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
 	struct fixture {
 		ref<core>           c = core::create(core::options{"config", "cache"});
 		ref<graph>          g;
 		ref<instance_store> store = instance_store::create();
+		ref<executor>       exec;
 
 		explicit fixture(const char* domain_id = fakes_detail::numbers_domain_id)
 		{
@@ -99,7 +201,58 @@ namespace {
 			c->registry().add(knurbs::make<fake_pack>());
 			c->registry().add(knurbs::make<fake_unpack>());
 			c->registry().add(knurbs::make<fake_wrap>());
+			c->registry().add(knurbs::make<counter>());
+			c->registry().add(knurbs::make<recorder>(int_rec_id, fakes_detail::numbers_domain_id, "int"));
+			c->registry().add(knurbs::make<recorder>(ctl_rec_id, fakes_detail::pipeline_id, "control"));
 			g = graph::create(c, domain_id);
+		}
+		~fixture()
+		{
+			if (exec) {
+				exec->stop();
+			}
+		}
+
+		node_id with(const char* type, const char* key, std::int64_t v)
+		{
+			auto s = data::create();
+			s->set_int(key, v);
+			return g->add_node(type, s);
+		}
+		node_id get(std::int64_t index, const char* mode = "absolute")
+		{
+			auto s = data::create();
+			s->set_int("index", index);
+			s->set_string("mode", mode);
+			return g->add_node(get_id, s);
+		}
+		ref<plan> compile_now()
+		{
+			auto p = compile(*g->snapshot(), c->registry(), *store);
+			for (auto& d : p->disabled()) {
+				print_message("disabled: %s\n", d.message.c_str());
+			}
+			assert_true(p->disabled().empty());
+			if (!exec) {
+				exec = executor::create(c, store, {});
+			}
+			exec->set_plan(p);
+			return p;
+		}
+		std::vector<int> seen(const char* id)
+		{
+			return *dynamic_cast<recorder&>(*c->registry().find(id)).seen;
+		}
+		std::vector<int> items(const endpoint& e, timestamp t)
+		{
+			std::vector<int> result;
+			auto*            list = dynamic_cast<value_list*>(exec->result(e, t).payload.get());
+			assert_non_null(list);
+			for (std::size_t i = 0; i < list->size(); ++i) {
+				auto* p = dynamic_cast<fake_payload*>(list->at(i).payload.get());
+				result.push_back(p ? p->value : -1);
+			}
+			return result;
 		}
 
 		node_id constant(std::string_view type)
@@ -307,6 +460,210 @@ static void test_compiler_resolves_list_outputs(void**)
 	assert_string_equal(fmt->describe().c_str(), "list.int[int:rgba]");
 }
 
+// --- core list nodes ---
+
+// make-list gathers its items in slot order and get picks one, for an element type that is no video type: the values
+// follow their sources tick by tick.
+static void test_make_list_get_values(void**)
+{
+	fixture f;
+	auto    a    = f.with(counter_id, "add", 10);
+	auto    b    = f.with(counter_id, "add", 20);
+	auto    c    = f.with(counter_id, "add", 30);
+	auto    list = f.g->add_node(make_list, data::create());
+	auto    pick = f.get(2);
+	auto    rec  = f.g->add_node(int_rec_id, data::create());
+	f.g->connect({a, "out"}, {list, "items.0"});
+	f.g->connect({b, "out"}, {list, "items.1"});
+	f.g->connect({c, "out"}, {list, "items.2"});
+	assert_true(f.g->port_type({list, "out"}) == "list.int");
+	f.g->connect({list, "out"}, {pick, "list"});
+	assert_true(f.g->port_type({pick, "out"}) == "int");
+	f.g->connect({pick, "out"}, {rec, "in"});
+	auto p = f.compile_now();
+	// No item has a format, but the list's length is known.
+	assert_string_equal(p->output_format({list, "out"})->describe().c_str(), "list.int[none, none, none]");
+	for (timestamp t : {0, 16'666'666, 33'333'333}) {
+		f.exec->tick(rec, t);
+	}
+	assert_true(f.seen(int_rec_id) == std::vector<int>({30, 31, 32}));
+	assert_true(f.items({list, "out"}, 33'333'333) == std::vector<int>({12, 22, 32}));
+	// Removing the last item's wire shrinks the list.
+	f.g->disconnect({list, "items.2"});
+	assert_int_equal(f.g->slot_count(list, "items"), 2);
+}
+
+// The same for video frames, with their formats.
+static void test_make_list_get_video(void**)
+{
+	fixture f(fakes_detail::pipeline_id);
+	auto    a    = f.g->add_node(source_id, data::create());
+	auto    s    = data::create();
+	s->set_string("format", "hdr");
+	auto b    = f.g->add_node(source_id, s);
+	auto list = f.g->add_node(make_list, data::create());
+	auto pick = f.get(1);
+	auto rec  = f.g->add_node(sink_id, data::create());
+	f.g->connect({a, "out"}, {list, "items.0"});
+	f.g->connect({b, "out"}, {list, "items.1"});
+	f.g->connect({list, "out"}, {pick, "list"});
+	f.g->connect({pick, "out"}, {rec, "in"});
+	assert_true(f.g->port_type({list, "out"}) == "list.video-cpu");
+	auto p = f.compile_now();
+	assert_string_equal(p->output_format({list, "out"})->describe().c_str(), "list.video-cpu[video-cpu:rgba, video-cpu:hdr]");
+	assert_string_equal(p->output_format({pick, "out"})->describe().c_str(), "video-cpu:hdr");
+	f.exec->tick(rec, 0);
+	f.exec->tick(rec, 16'666'666);
+	auto& r = *dynamic_cast<fake_sink&>(*f.c->registry().find(sink_id)).record;
+	assert_int_equal(r.entries.size(), 2);
+	assert_int_equal(r.entries[0].second, 1);
+	assert_int_equal(r.entries[1].second, 2);
+}
+
+// length gives the length of a list as a control value.
+static void test_length_value(void**)
+{
+	fixture f(fakes_detail::pipeline_id);
+	auto    list = f.g->add_node(make_list, data::create());
+	for (int i = 0; i < 3; ++i) {
+		auto src = f.g->add_node(source_id, data::create());
+		f.g->connect({src, "out"}, {list, "items." + std::to_string(i)});
+	}
+	auto len = f.g->add_node(length_id, data::create());
+	auto rec = f.g->add_node(ctl_rec_id, data::create());
+	f.g->connect({list, "out"}, {len, "list"});
+	assert_true(f.g->port_type({len, "out"}) == "control");
+	f.g->connect({len, "out"}, {rec, "in"});
+	f.compile_now();
+	f.exec->tick(rec, 0);
+	assert_true(f.seen(ctl_rec_id) == std::vector<int>({3}));
+	// length needs the pipeline domain's control type: it is not available in other domains.
+	fixture numbers;
+	KNURBS_ASSERT_THROWS(numbers.g->add_node(length_id, data::create()), knurbs::error::invalid_argument);
+}
+
+// concat joins its lists in slot order; its format is the items' formats in that order.
+static void test_concat_order(void**)
+{
+	fixture f;
+	auto    first  = f.g->add_node(make_list, data::create());
+	auto    second = f.g->add_node(make_list, data::create());
+	auto    s      = data::create();
+	s->set_string("type", "int");
+	s->set_string("format", "k");
+	auto k = f.g->add_node(const_id, s);
+	f.g->connect({f.with(counter_id, "add", 1), "out"}, {first, "items.0"});
+	f.g->connect({f.with(counter_id, "add", 2), "out"}, {first, "items.1"});
+	f.g->connect({k, "out"}, {second, "items.0"});
+	auto cat = f.g->add_node(concat_id, data::create());
+	f.g->connect({second, "out"}, {cat, "lists.0"});
+	f.g->connect({first, "out"}, {cat, "lists.1"});
+	assert_true(f.g->port_type({cat, "out"}) == "list.int");
+	auto pick = f.get(0);
+	auto rec  = f.g->add_node(int_rec_id, data::create());
+	f.g->connect({cat, "out"}, {pick, "list"});
+	f.g->connect({pick, "out"}, {rec, "in"});
+	auto p = f.compile_now();
+	assert_string_equal(p->output_format({cat, "out"})->describe().c_str(), "list.int[int:k, none, none]");
+	f.exec->tick(rec, 0);
+	assert_true(f.items({cat, "out"}, 0) == std::vector<int>({0, 1, 2}));
+	// Lists of another element type don't go in.
+	auto floats = f.g->add_node(make_list, data::create());
+	auto fs     = data::create();
+	fs->set_string("type", "float");
+	f.g->connect({f.g->add_node(const_id, fs), "out"}, {floats, "items.0"});
+	KNURBS_ASSERT_THROWS(f.g->connect({floats, "out"}, {cat, "lists.2"}), knurbs::error::invalid_argument);
+}
+
+// An index outside the list gives the fallback value (the node still runs), and the compile says so when it can tell.
+static void test_get_out_of_range(void**)
+{
+	fixture f;
+	auto    list = f.g->add_node(make_list, data::create());
+	f.g->connect({f.with(counter_id, "add", 1), "out"}, {list, "items.0"});
+	f.g->connect({f.with(counter_id, "add", 2), "out"}, {list, "items.1"});
+	auto pick = f.get(5);
+	auto rec  = f.g->add_node(int_rec_id, data::create());
+	f.g->connect({list, "out"}, {pick, "list"});
+	f.g->connect({pick, "out"}, {rec, "in"});
+	auto p = f.compile_now();
+	assert_int_equal(p->warnings().size(), 1);
+	assert_true(p->warnings()[0].node == pick);
+	assert_string_equal(p->warnings()[0].message.c_str(), "get: index 5 is out of range (the list has 2 items)");
+	assert_null(p->output_format({pick, "out"}).get());
+	f.exec->tick(rec, 0);
+	assert_true(f.seen(int_rec_id) == std::vector<int>({-1}));
+	// In range again: no warning.
+	auto s = data::create();
+	s->set_int("index", 1);
+	f.g->set_settings(pick, s);
+	p = f.compile_now();
+	assert_true(p->warnings().empty());
+	f.exec->tick(rec, 16'666'666);
+	assert_true(f.seen(int_rec_id) == std::vector<int>({-1, 3}));
+}
+
+// A list of video-cpu does not go into a list of video-gpu, even though a video-cpu frame would be uploaded.
+static void test_core_lists_not_bridged(void**)
+{
+	fixture f(fakes_detail::pipeline_id);
+	pipeline_domain(*f.c)->set_bridge("video-cpu", "video-gpu", upload_id);
+	auto cpu = f.g->add_node(make_list, data::create());
+	f.g->connect({f.g->add_node(source_id, data::create()), "out"}, {cpu, "items.0"});
+	auto pick = f.get(0);
+	f.g->connect({pick, "out"}, {f.g->add_node("com.example.fake.gpu-sink", data::create()), "in"});
+	assert_true(f.g->port_type({pick, "list"}) == "list.video-gpu");
+	assert_true(thrown<knurbs::error::invalid_argument>([&] { f.g->connect({cpu, "out"}, {pick, "list"}); })
+				== "type mismatch: list.video-cpu vs list.video-gpu");
+	// Element by element it is the user's: get, then the bridge, then make-list.
+	auto each = f.get(0);
+	f.g->connect({cpu, "out"}, {each, "list"});
+	auto gpu = f.g->add_node(make_list, data::create());
+	f.g->connect({gpu, "out"}, {pick, "list"});
+	auto ids = f.g->connect({each, "out"}, {gpu, "items.0"});
+	assert_int_equal(ids.size(), 1); // the upload node
+	assert_true(f.g->port_type({gpu, "items.0"}) == "video-gpu");
+}
+
+// List types are written as their IDs (here in the settings of repeat groups) and read back.
+static void test_file_round_trip(void**)
+{
+	using namespace repeat_helpers;
+	fixture f(fakes_detail::pipeline_id);
+	auto    add  = pass_node("com.example.fake.add");
+	auto    down = carried_chain(add, 3);
+	down.collect = {{"levels", add.out().id, "video-cpu"}};
+	inner_node pick{uuid::generate(), get_id, data::create(), {{uuid::generate(), "list", false}, {uuid::generate(), "out", true}}};
+	inner_node sink{uuid::generate(), sink_id, data::create(), {{uuid::generate(), "in", false}}};
+	repeat_def up;
+	up.count  = 3;
+	up.graph  = graph_data({pick, sink}, {{pick.out().id, sink.in().id}});
+	up.inputs = {{"list", pick.in("list").id, "list.video-cpu"}};
+
+	auto src    = f.g->add_node(source_id, data::create());
+	auto first  = f.g->add_node("com.xaymar.knurbs.graph.repeat", down.settings());
+	auto second = f.g->add_node("com.xaymar.knurbs.graph.repeat", up.settings());
+	auto len    = f.g->add_node(length_id, data::create());
+	f.g->connect({src, "out"}, {first, "v"});
+	f.g->connect({first, "levels"}, {second, "list"});
+	f.g->connect({first, "levels"}, {len, "list"});
+	assert_true(f.g->port_type({first, "levels"}) == "list.video-cpu");
+	f.compile_now();
+
+	auto json = to_data(*f.g->snapshot())->to_json();
+	assert_non_null(std::strstr(json.c_str(), "\"list.video-cpu\""));
+	auto g2 = from_data(f.c, *data::from_json(json));
+	assert_true(g2->port_type({first, "levels"}) == "list.video-cpu");
+	assert_true(g2->port_type({second, "list"}) == "list.video-cpu");
+	assert_true(g2->port_type({len, "list"}) == "list.video-cpu");
+	assert_string_equal(to_data(*g2->snapshot())->to_json().c_str(), json.c_str());
+
+	// A repeat group that collects lists declares lists of lists: that is refused.
+	auto bad = down;
+	bad.collect = {{"levels", add.out().id, "list.video-cpu"}};
+	KNURBS_ASSERT_THROWS(f.g->add_node("com.xaymar.knurbs.graph.repeat", bad.settings()), knurbs::error::invalid_argument);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -320,6 +677,13 @@ int main()
 		cmocka_unit_test(test_no_list_of_lists_through_variable),
 		cmocka_unit_test(test_no_list_bridge),
 		cmocka_unit_test(test_compiler_resolves_list_outputs),
+		cmocka_unit_test(test_make_list_get_values),
+		cmocka_unit_test(test_make_list_get_video),
+		cmocka_unit_test(test_length_value),
+		cmocka_unit_test(test_concat_order),
+		cmocka_unit_test(test_get_out_of_range),
+		cmocka_unit_test(test_core_lists_not_bridged),
+		cmocka_unit_test(test_file_round_trip),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

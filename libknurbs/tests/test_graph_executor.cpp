@@ -37,7 +37,7 @@ namespace {
 	constexpr const char* wait_id           = "com.example.fake.wait";
 	constexpr const char* previous_frame_id = "com.xaymar.knurbs.graph.previous-frame";
 	constexpr const char* repeat_id         = "com.xaymar.knurbs.graph.repeat";
-	constexpr const char* index_id          = "com.xaymar.knurbs.graph.index";
+	constexpr const char* index_id          = "com.xaymar.knurbs.graph.get";
 	constexpr const char* value_id          = "com.example.value";
 	constexpr const char* gpu_record_id     = "com.example.gpu-record";
 	constexpr const char* slot_reader_id    = "com.example.slot-reader";
@@ -711,7 +711,7 @@ static void test_repeat_collect_and_index_values(void**)
 	auto idx_settings = data::create();
 	idx_settings->set_string("mode", "absolute");
 	idx_settings->set_int("index", 0);
-	// The items are video-cpu frames: so is the index node's output, into a video-cpu sink.
+	// The items are video-cpu frames: so is the get node's output, into a video-cpu sink.
 	auto src = f.with_int(value_id, "value", 10);
 	auto rep = f.node(repeat_id, def.settings());
 	auto idx = f.node(index_id, idx_settings);
@@ -753,7 +753,7 @@ static void test_repeat_reverse_iteration_values(void**)
 	repeat_def up;
 	up.count  = 4;
 	up.graph  = graph_data({idx, rec}, {{idx.out().id, rec.in().id}});
-	up.inputs = {{"list", idx.in("list").id, "video-list"}};
+	up.inputs = {{"list", idx.in("list").id, "list.video-cpu"}};
 
 	auto src    = f.with_int(value_id, "value", 10);
 	auto first  = f.node(repeat_id, down.settings());
@@ -859,7 +859,6 @@ static void test_collect_uses_its_slots(void**)
 	fixture f;
 	auto    cs = data::create();
 	cs->set_int("count", 5);
-	cs->set_string("type", "video-cpu");
 	auto a   = f.with_int(value_id, "value", 1);
 	auto b   = f.with_int(value_id, "value", 2);
 	auto col = f.node("com.xaymar.knurbs.graph.collect", cs);

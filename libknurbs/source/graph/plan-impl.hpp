@@ -66,6 +66,7 @@ namespace knurbs::graph::detail {
 		public:
 		std::uint64_t         revision = 0;
 		std::vector<diagnostic> disabled; // on the nodes of `source` (see diagnostics_builder)
+		std::vector<diagnostic> warnings; // likewise
 		std::vector<node_id>  order;
 		ref<snapshot>         snap;   // what the plan was compiled from: `source` with its templates and repeat groups expanded
 		ref<snapshot>         source; // the snapshot compile() was given (the graph the user edits)

@@ -111,7 +111,7 @@ namespace knurbs::graph::detail {
 					r.type_version = t->version();
 				}
 				r.settings = data::create();
-				r.settings->set_string("type", c.type);
+				r.bound_types.emplace("t", c.type);
 				for (std::uint64_t i = 0; i < count; ++i) {
 					r.slots.push_back({uuid::derive(repeat_.id, base + "/slot/" + std::to_string(i)), "items", data::create()});
 					r.pins.push_back({uuid::derive(repeat_.id, base + "/" + std::to_string(i)), "items." + std::to_string(i), false, "items",
@@ -385,6 +385,11 @@ namespace knurbs::graph::detail {
 		for (auto& c : spec.carried) {
 			if (!in_names.insert(c.name).second || !out_names.insert(c.name).second) {
 				bad("repeat", "carried " + c.name + " clashes with another port");
+			}
+		}
+		for (auto& p : spec.collect) {
+			if (list_element(p.type)) {
+				bad("repeat", "collect " + p.name + " is of a list type: there are no lists of lists");
 			}
 		}
 		for (auto* list : {&spec.outputs, &spec.collect}) {

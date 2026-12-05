@@ -17,7 +17,7 @@ namespace knurbs::graph {
 		class plan_impl;
 	}
 
-	// Why a node does not run.
+	// Why a node does not run (plan::disabled), or what is wrong with one that does (plan::warnings).
 	struct diagnostic {
 		node_id     node;
 		std::string message;
@@ -61,6 +61,9 @@ namespace knurbs::graph {
 		// group is reported on the node it was expanded from, as "inner node <type id> (<inner id>): <reason>", once per
 		// reason (" (and N more inner nodes)" when other inner nodes of it have the same one).
 		const std::vector<diagnostic>& disabled() const noexcept;
+		// What the compile found wrong with nodes that do run, such as a get node whose index is outside its list (it
+		// gives the fallback value then), in snapshot order and reported on the graph's own nodes like disabled().
+		const std::vector<diagnostic>& warnings() const noexcept;
 		// A topological order of every enabled node.
 		std::vector<node_id> order() const;
 		// Every wire of the expanded snapshot, with its format.

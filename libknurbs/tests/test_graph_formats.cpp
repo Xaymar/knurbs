@@ -6,6 +6,7 @@
 
 #include "knurbs/core.hpp"
 #include "knurbs/data.hpp"
+#include "knurbs/error.hpp"
 #include "knurbs/graph/compiler.hpp"
 #include "knurbs/graph/domain.hpp"
 #include "knurbs/graph/graph.hpp"
@@ -512,20 +513,18 @@ static void test_breaker_consumer_waits_for_breaker_format(void**)
 	assert_true(p->output_format({want, "out"})->describe() == "video-cpu:hdr");
 }
 
-// A collect node reports the formats of its items as a list format, and an index node the format of the item it
+// A make-list node reports the formats of its items as a list format, and a get node the format of the item it
 // picks, so a consumer of the picked item is checked like any other: here it wants hdr and gets rgba.
-static void test_formats_through_collect_and_index(void**)
+static void test_formats_through_make_list_and_get(void**)
 {
 	fixture f;
-	auto    a  = f.node(source_id, "format", "rgba");
-	auto    b  = f.node(source_id, "format", "hdr");
-	auto    cs = knurbs::data::create();
-	cs->set_string("type", "video-cpu");
-	auto col = f.g->add_node("com.xaymar.knurbs.graph.collect", cs);
-	auto is  = knurbs::data::create();
+	auto    a     = f.node(source_id, "format", "rgba");
+	auto    b     = f.node(source_id, "format", "hdr");
+	auto    col   = f.g->add_node("com.xaymar.knurbs.graph.make-list", knurbs::data::create());
+	auto    is    = knurbs::data::create();
 	is->set_int("index", 1);
-	auto first = f.g->add_node("com.xaymar.knurbs.graph.index", knurbs::data::create());
-	auto second = f.g->add_node("com.xaymar.knurbs.graph.index", is);
+	auto first  = f.g->add_node("com.xaymar.knurbs.graph.get", knurbs::data::create());
+	auto second = f.g->add_node("com.xaymar.knurbs.graph.get", is);
 	auto ok     = f.node(sink_id, "wants", "hdr");
 	auto bad    = f.node(sink_id, "wants", "hdr");
 	f.g->connect({a, "out"}, {col, "items.0"});
@@ -534,16 +533,15 @@ static void test_formats_through_collect_and_index(void**)
 	f.g->connect({col, "out"}, {second, "list"});
 	f.g->connect({second, "out"}, {ok, "in"});
 	f.g->connect({first, "out"}, {bad, "in"});
-	// Picking a video-cpu item into a video-gpu input is caught too.
-	auto third = f.g->add_node("com.xaymar.knurbs.graph.index", knurbs::data::create());
+	// The picked item has the element type: a video-cpu item does not go into a video-gpu input.
+	auto third = f.g->add_node("com.xaymar.knurbs.graph.get", knurbs::data::create());
 	auto gpu   = f.node(gpu_sink);
 	f.g->connect({col, "out"}, {third, "list"});
-	f.g->connect({third, "out"}, {gpu, "in"});
+	KNURBS_ASSERT_THROWS(f.g->connect({third, "out"}, {gpu, "in"}), knurbs::error::invalid_argument);
 	auto p = f.compile_now();
-	assert_string_equal(diag_of(*p, third)->message.c_str(), "reported format of type video-cpu on a video-gpu port");
 
 	assert_non_null(p->output_format({col, "out"}).get());
-	assert_string_equal(p->output_format({col, "out"})->describe().c_str(), "video-list[video-cpu:rgba, video-cpu:hdr]");
+	assert_string_equal(p->output_format({col, "out"})->describe().c_str(), "list.video-cpu[video-cpu:rgba, video-cpu:hdr]");
 	assert_string_equal(p->output_format({second, "out"})->describe().c_str(), "video-cpu:hdr");
 	assert_string_equal(p->output_format({first, "out"})->describe().c_str(), "video-cpu:rgba");
 	assert_null(diag_of(*p, ok));
@@ -572,7 +570,7 @@ int main()
 		cmocka_unit_test(test_mismatch_through_previous_frame),
 		cmocka_unit_test(test_formats_through_previous_frame),
 		cmocka_unit_test(test_breaker_consumer_waits_for_breaker_format),
-		cmocka_unit_test(test_formats_through_collect_and_index),
+		cmocka_unit_test(test_formats_through_make_list_and_get),
 		cmocka_unit_test(test_formats_follow_compiled_settings),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);

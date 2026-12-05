@@ -140,13 +140,9 @@ namespace knurbs::graph {
 			static_cast<domain_impl&>(d).freeze();
 		}
 
-		namespace {
-			constexpr std::string_view pipeline_id = "com.xaymar.knurbs.graph.pipeline";
-		}
-
 		void register_pipeline_domain(domain_registry& registry)
 		{
-			auto d = domain::create(pipeline_id);
+			auto d = domain::create(pipeline_domain_id);
 			d->add_type("video-gpu", {"video"});
 			d->add_type("video-cpu", {"video"});
 			d->add_type("audio");
@@ -217,7 +213,7 @@ namespace knurbs::graph {
 
 	ref<domain> pipeline_domain(core& c)
 	{
-		auto d = c.graph_domains().find(detail::pipeline_id);
+		auto d = c.graph_domains().find(detail::pipeline_domain_id);
 		if (!d) {
 			throw error::not_found("domain registry: the pipeline domain is not registered");
 		}

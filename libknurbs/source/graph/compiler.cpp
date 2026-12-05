@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../registry-impl.hpp"
+#include "core-nodes.hpp"
 #include "instance-store.hpp"
 #include "knurbs/core.hpp"
 #include "knurbs/error.hpp"
@@ -364,6 +365,7 @@ namespace knurbs::graph {
 		// same fixpoint as above, so the nodes it feeds are skipped when their turn comes.
 		std::map<pin_id, ref<format>> output_fmt;
 		std::vector<format_mismatch>  mismatches;
+		std::vector<std::pair<std::size_t, std::string>> warnings; // (node, message) of enabled nodes
 		std::map<pin_id, pin_id>      producer_pin; // input pin -> the output pin wired to it
 		for (auto& e : edges) {
 			producer_pin.emplace(e.to_pin, e.from_pin);
@@ -435,7 +437,23 @@ namespace knurbs::graph {
 
 			format_map produced;
 			try {
-				produced = inst->output_formats(offered, *nodes[n].settings);
+				// A core list node is told its inputs and its output type too, which give its list's length.
+				if (auto* list = dynamic_cast<detail::list_node*>(inst.get())) {
+					detail::list_resolve what;
+					for (auto& in : info[n].inputs) {
+						what.inputs.push_back(in.key);
+					}
+					if (auto o = std::ranges::find(info[n].outputs, std::string_view("out"), &output_info::key); o != info[n].outputs.end()) {
+						what.out_type = o->type;
+					}
+					auto resolved = list->resolve(offered, what, *nodes[n].settings);
+					produced      = std::move(resolved.formats);
+					if (!resolved.warning.empty()) {
+						warnings.emplace_back(n, std::move(resolved.warning));
+					}
+				} else {
+					produced = inst->output_formats(offered, *nodes[n].settings);
+				}
 				for (auto& [key, fmt] : produced) {
 					auto o = std::ranges::find(info[n].outputs, key, &output_info::key);
 					if (o == info[n].outputs.end() || !fmt || o->type.empty() || fmt->type() == o->type) {
@@ -482,6 +500,7 @@ namespace knurbs::graph {
 			}
 			output_fmt.clear();
 			mismatches.clear();
+			warnings.clear();
 			std::vector<bool>        resolved(nodes.size(), false);
 			std::vector<std::size_t> pending = order_of();
 			bool                     seeded  = false;
@@ -589,6 +608,14 @@ namespace knurbs::graph {
 			result->wire_list.push_back({*from, *to, f != result->formats.end() ? f->second : ref<format>()});
 		}
 		result->disabled = std::move(disabled).finish();
+		detail::diagnostics_builder warned(origins);
+		std::ranges::stable_sort(warnings, {}, &std::pair<std::size_t, std::string>::first);
+		for (auto& [n, message] : warnings) {
+			if (info[n].reason.empty()) {
+				warned.add(nodes[n].id, nodes[n].type_id, message);
+			}
+		}
+		result->warnings = std::move(warned).finish();
 		// A mismatch on an input that replaced an input of an expanded node is that node's (once per input), so that
 		// insert_conversions puts the convert node on the user's wire. One between two inner nodes is not the graph's to
 		// fix: the expanded node reports it (see disabled).
@@ -747,6 +774,11 @@ namespace knurbs::graph {
 	const std::vector<diagnostic>& plan::disabled() const noexcept
 	{
 		return static_cast<const detail::plan_impl*>(this)->disabled;
+	}
+
+	const std::vector<diagnostic>& plan::warnings() const noexcept
+	{
+		return static_cast<const detail::plan_impl*>(this)->warnings;
 	}
 
 	std::vector<node_id> plan::order() const
