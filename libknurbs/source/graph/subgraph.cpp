@@ -447,7 +447,7 @@ namespace knurbs::graph::detail {
 			if (is_repeat(node)) {
 				e = expander(types, options, node).expand(g.nodes.size());
 			} else {
-				resolved_template resolved = resolve_template(options.templates, *node.settings);
+				resolved_template resolved = resolve_template(options.templates.get(), *node.settings);
 				if (!resolved.file) {
 					unresolved.insert(node.id);
 					continue;

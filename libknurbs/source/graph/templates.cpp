@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -12,6 +14,7 @@
 #include "knurbs/error.hpp"
 #include "knurbs/log.hpp"
 #include "graph-parse.hpp"
+#include "subgraph.hpp"
 #include "templates-impl.hpp"
 
 namespace knurbs::graph {
@@ -215,7 +218,7 @@ namespace knurbs::graph {
 			return use;
 		}
 
-		resolved_template resolve_template(const ref<template_library>& library, const data& settings)
+		resolved_template resolve_template(const template_library* library, const data& settings)
 		{
 			if (!library) {
 				return {};
@@ -342,6 +345,73 @@ namespace knurbs::graph {
 			}
 		}
 		return settings;
+	}
+
+	namespace {
+
+		// Calls `visit` with the settings of every template node among the `nodes` of a graph (a graph file, or the inner
+		// graph of a repeat node), the ones inside repeat nodes too.
+		void scan_nodes(const data& graph, const std::function<void(const data&)>& visit)
+		{
+			for (auto& n : detail::read_array(graph, "nodes", "graph")) {
+				if (!n->has("type") || !n->has("settings")) {
+					continue;
+				}
+				auto type     = n->get_string("type");
+				auto settings = n->get_object("settings");
+				if (type == template_node_type_id) {
+					visit(*settings);
+				} else if (type == detail::repeat_type_id && settings->has("graph")) {
+					scan_nodes(*settings->get_object("graph"), visit);
+				}
+			}
+		}
+
+	} // namespace
+
+	ref<data> export_collection(const snapshot& snap, const template_library& library, const std::vector<std::string>& bundled_ids)
+	{
+		auto                              templates = data_array::create();
+		std::set<std::pair<std::string, std::uint32_t>> packed;
+		std::vector<ref<data>>            pending; // settings of template nodes still to resolve
+
+		auto resolve = [&](const data& settings) {
+			auto resolved = detail::resolve_template(&library, settings);
+			if (!resolved.file || std::ranges::find(bundled_ids, resolved.header.id) != bundled_ids.end()) {
+				return; // not installed (the node shows as missing), or shipped with the application
+			}
+			if (!packed.insert({resolved.header.id, resolved.header.version}).second) {
+				return;
+			}
+			templates->push_back(resolved.file);
+			scan_nodes(*resolved.file, [&](const data& s) { pending.push_back(s.clone()); });
+		};
+		for (const node_record& n : snap.nodes()) {
+			if (n.missing) {
+				continue;
+			}
+			if (n.type_id == template_node_type_id) {
+				pending.push_back(n.settings);
+			} else if (n.type_id == detail::repeat_type_id && n.settings->has("graph")) {
+				scan_nodes(*n.settings->get_object("graph"), [&](const data& s) { pending.push_back(s.clone()); });
+			}
+		}
+		// Templates in the order they are found, so that the result does not depend on anything but the graph.
+		for (std::size_t i = 0; i < pending.size(); ++i) {
+			resolve(*pending[i]);
+		}
+
+		auto result = data::create();
+		result->set_object("graph", to_data(snap));
+		result->set_array("templates", templates);
+		return result;
+	}
+
+	void import_collection(const data& collection, template_library& library)
+	{
+		for (auto& file : detail::read_array(collection, "templates", "collection")) {
+			library.add(file->clone());
+		}
 	}
 
 } // namespace knurbs::graph

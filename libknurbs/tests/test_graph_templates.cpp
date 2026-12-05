@@ -439,6 +439,87 @@ static void test_steps_limit_counts_templates(void**)
 	assert_true(compile(*f.g->snapshot(), f.c->registry(), *f.store, o)->disabled().empty());
 }
 
+namespace {
+
+	// in -> use(inner) -> out
+	ref<data> wrapping(fixture& f, const std::string& id, const ref<data>& inner)
+	{
+		return f.make_file(id, 1, [&](graph& g, template_header& h) {
+			auto use  = g.add_node(template_node_type_id, template_node_settings(*inner));
+			h.inputs  = {port_of("in", g.pin({use, "in"}))};
+			h.outputs = {port_of("out", g.pin({use, "out"}))};
+		});
+	}
+
+	std::vector<std::string> ids_of(const data& collection)
+	{
+		std::vector<std::string> ids;
+		auto                     templates = collection.get_array("templates");
+		for (std::size_t i = 0; i < templates->size(); ++i) {
+			ids.push_back(templates->at(i)->get_string("id"));
+		}
+		return ids;
+	}
+
+} // namespace
+
+static void test_export_packs_non_bundled(void**)
+{
+	fixture f;
+	auto    bundled  = plus(f, "com.example.bundled", 1, 1, 1);
+	auto    helper   = plus(f, "com.example.helper", 1, 1, 1);
+	auto    user     = wrapping(f, "com.example.user", helper); // uses a template of its own
+	auto    unused   = plus(f, "com.example.unused", 1, 1, 1);
+	for (auto& t : {bundled, helper, user, unused}) {
+		f.lib->add(t);
+	}
+	node_id src, snk;
+	f.between(template_node_settings(*bundled), src, snk);
+	auto other = f.g->add_node(template_node_type_id, template_node_settings(*user));
+	f.g->connect({src, "out"}, {other, "in"});
+
+	auto collection = export_collection(*f.g->snapshot(), *f.lib, {"com.example.bundled"});
+	assert_true(ids_of(*collection) == std::vector<std::string>({"com.example.user", "com.example.helper"}));
+	// The graph is the file of the graph.
+	assert_string_equal(collection->get_object("graph")->to_json().c_str(), to_data(*f.g->snapshot())->to_json().c_str());
+
+	// Importing installs them, and what comes out of a file works.
+	auto fresh = template_library::create(f.c);
+	auto text  = data::from_json(collection->to_json());
+	import_collection(*text, *fresh);
+	assert_int_equal(fresh->list().size(), 2);
+	assert_true(fresh->find("com.example.helper", 1).get() != nullptr);
+	assert_true(fresh->find("com.example.bundled", 1).get() == nullptr);
+	import_collection(*text, *fresh); // again: replaced, not doubled
+	assert_int_equal(fresh->list().size(), 2);
+}
+
+static void test_export_follows_repeat_and_skips_missing(void**)
+{
+	fixture f;
+	auto    inner = plus(f, "com.example.inner", 1, 1, 1);
+	f.lib->add(inner);
+	auto absent = plus(f, "com.example.absent", 1, 1, 1); // not in the library
+	node_id src, snk;
+	f.between(template_node_settings(*absent), src, snk);
+	// A repeat node whose graph uses `inner`.
+	auto graph = data::create();
+	auto nodes = data_array::create();
+	auto n     = data::create();
+	n->set_string("id", uuid::generate().to_string());
+	n->set_string("type", template_node_type_id);
+	n->set_object("settings", template_node_settings(*inner));
+	nodes->push_back(n);
+	graph->set_array("nodes", nodes);
+	auto settings = data::create();
+	settings->set_int("count", 2);
+	settings->set_object("graph", graph);
+	f.g->add_node("com.xaymar.knurbs.graph.repeat", settings);
+
+	auto collection = export_collection(*f.g->snapshot(), *f.lib, {});
+	assert_true(ids_of(*collection) == std::vector<std::string>({"com.example.inner"}));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -456,6 +537,8 @@ int main()
 		cmocka_unit_test(test_nested_template_cycle_rejected),
 		cmocka_unit_test(test_template_with_repeat_inside),
 		cmocka_unit_test(test_steps_limit_counts_templates),
+		cmocka_unit_test(test_export_packs_non_bundled),
+		cmocka_unit_test(test_export_follows_repeat_and_skips_missing),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

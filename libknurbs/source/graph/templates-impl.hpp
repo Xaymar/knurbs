@@ -41,7 +41,7 @@ namespace knurbs::graph::detail {
 		ref<data>       file;
 		template_header header;
 	};
-	resolved_template resolve_template(const ref<template_library>& library, const data& settings);
+	resolved_template resolve_template(const template_library* library, const data& settings);
 
 	// Copies the value of `from_key` of `from` (of whatever type) to `to_key` of `to`; false when `from` has none.
 	bool copy_value(const data& from, std::string_view from_key, data& to, std::string_view to_key);

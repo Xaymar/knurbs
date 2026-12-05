@@ -72,4 +72,14 @@ namespace knurbs::graph {
 		ref<data> newest_compatible(std::string_view id, std::string_view signature) const;
 	};
 
+	// A scene collection ready to share: `{ "graph": <graph file of snap>, "templates": [<template file>, ...] }`, with
+	// the template files of every template `snap` uses that is not one of `bundled_ids` (the IDs of the templates that
+	// ship with the application), the ones those use too. A used template is the version a compile would run (see
+	// template_node_type_id); one that is not in `library` is left out. Bundled templates are not looked into.
+	KNURBS_API ref<data> export_collection(const snapshot& snap, const template_library& library, const std::vector<std::string>& bundled_ids);
+
+	// Adds the `templates` of a collection to `library` (see template_library::add, whose errors it throws). The
+	// `graph` is for from_data.
+	KNURBS_API void import_collection(const data& collection, template_library& library);
+
 } // namespace knurbs::graph
