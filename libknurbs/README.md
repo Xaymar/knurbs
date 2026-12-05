@@ -55,6 +55,22 @@ graph; the model itself knows nothing about video or audio.
   (`set_bridge`) and format converters tell the graph which node converts between two types or two formats.
 - **Port type**: a fixed type ID, or a type variable (a name local to the node, with an optional class constraint)
   that is bound by the first wire. A `format` (implemented by the layer that owns the data) says more than the type.
+- **Lists**: every type `X` a domain adds gets its list type `list.X` (`list.video-gpu`, `list.audio`,
+  `list.control`, ...; `list_type()`/`list_element()`), in the class `list` only (and `any`), so domains added later
+  get lists too. There are no lists of lists: `list.*` types and the class `list` can't be added by hand, and a
+  `list.list.X` port fails to connect. A port is a list of a type variable with `type_expr::list`
+  (`type_expr{{}, "t", "video", true}`: a list of t, the constraint on the element); the first wire binds t from
+  the list side (`list.X` binds X) or the element side. Lists are never bridged: a `list.video-cpu` into a
+  `list.video-gpu` is a type error at connect; convert element by element (`get`, the bridge, `make-list`). A list's
+  length is known at compile time, from slots and repeat counts: its `list_format` has an entry per item (empty for
+  an item without a format), whatever the element type. A list value is a `value_list`.
+- **List nodes** (domain-less unless noted, under `com.xaymar.knurbs.graph.`): `make-list` (variadic `items` of t,
+  slots grow on connect and shrink when unwired, `out` a list of t in slot order); `get` (`list` to `out` t; settings
+  `index`, default 0, and `mode`: `absolute`, `iteration` adds the repeat iteration, `reverse-iteration` counts back
+  from the last one; an index outside the list gives the fallback value, and `plan::warnings()` reports it when the
+  length is known); `length` (`list` to `out` of type `control`, a `data` payload with the int `value`; only in the
+  pipeline domain, the one with a `control` type); `concat` (variadic `lists`, all lists of one t, joined in slot
+  order; a list input with the fallback value adds nothing); `collect` (made by repeat expansion, like `make-list`).
 - **Groups and slots**: a node's ports are in groups. A single group is a set of ordinary ports; a variadic group is a
   list of slots (`min`/`max`, optionally `auto_shrink`: a slot left with no wires is removed). Every slot has all of
   the group's ports, which are therefore added and removed together (linked), and its own settings. Port keys hold the
@@ -70,9 +86,13 @@ graph; the model itself knows nothing about video or audio.
   nodes that only feed a `previous-frame` (cycle-breaking) node.
 - **Explicit conversions**: a format mismatch is never fixed silently. `graph::insert_conversions` adds visible
   converter nodes (`auto-inserted` = true) for the mismatches of a plan, and the caller compiles again.
+- **Warnings**: `plan::warnings()` lists what the compile found wrong with nodes that still run (a constant `get`
+  index outside its list), reported on the graph's own nodes like `plan::disabled()`.
 - **Repeat groups** (`com.xaymar.knurbs.graph.repeat`): a node with `count` copies of an inner body, expanded at
   compile time (at most `compile_options::max_repeat_count`; `max_steps` bounds the whole expansion). IDs of the
-  copies derive from the repeat node (`uuid::derive`), so they stay stable.
+  copies derive from the repeat node (`uuid::derive`), so they stay stable. A `collect` entry of element type `X`
+  gives the repeat node an output of type `list.X` with the value of every iteration (`X` may not be a list); inside
+  a second group, `get` with `mode` `iteration` or `reverse-iteration` picks them back (the bloom pattern).
 - **Templates**: a graph file with a header (ID, version, signature, exposed ports and parameters). A template node
   references it by ID, version and signature; the compiler uses the newest version with the saved signature, else
   exactly the saved version, else disables the node with "missing template <id> <version>" and keeps its wires.
@@ -81,7 +101,8 @@ graph; the model itself knows nothing about video or audio.
   graph's own nodes: an inner node's diagnostic (`plan::disabled()`, `executor::disabled()`) names the node it was
   expanded from, a mismatch at an inner input that an outer input feeds is that outer input's (so the convert node
   goes on the graph's wire), and `plan::output_format()` and `executor::result()` take an expanded node's outputs.
-- **Graph files** (`to_data`/`from_data`): JSON with sorted keys, every ID kept. A node whose type is not registered,
+- **Graph files** (`to_data`/`from_data`): JSON with sorted keys, every ID kept. Types, list types included, are
+  written as their IDs (`list.video-cpu`). A node whose type is not registered,
   is newer than the registered one or fails to migrate loads as a **missing node**: it keeps its type ID, version,
   settings, slots, pins and wires, is disabled when compiled, and is written back as loaded.
 - **Executor**: runs a plan tick by tick, per clock root, with a cache of the last `history` timestamps per node.
