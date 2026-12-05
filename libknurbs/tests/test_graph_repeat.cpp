@@ -43,7 +43,7 @@ namespace {
 			iteration = settings.has("repeat-iteration") ? settings.get_int("repeat-iteration") : -1;
 			count     = settings.has("repeat-count") ? settings.get_int("repeat-count") : -1;
 		}
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const data&) override
 		{
 			return {};
 		}

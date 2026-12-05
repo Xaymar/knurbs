@@ -18,7 +18,7 @@ namespace knurbs::graph::detail {
 		class previous_frame_type final : public node_type {
 			class instance final : public node_instance {
 				public:
-				format_map output_formats(const format_map& inputs) override
+				format_map output_formats(const format_map& inputs, const data&) override
 				{
 					auto it = inputs.find("in");
 					if (it == inputs.end()) {
@@ -77,7 +77,7 @@ namespace knurbs::graph::detail {
 		class repeat_type final : public node_type {
 			class instance final : public node_instance {
 				public:
-				format_map output_formats(const format_map&) override
+				format_map output_formats(const format_map&, const data&) override
 				{
 					return {};
 				}
@@ -141,7 +141,7 @@ namespace knurbs::graph::detail {
 				{
 					count_ = settings.has("count") ? settings.get_int("count") : 0;
 				}
-				format_map output_formats(const format_map&) override
+				format_map output_formats(const format_map&, const data&) override
 				{
 					return {};
 				}
@@ -212,7 +212,7 @@ namespace knurbs::graph::detail {
 						throw error::invalid_argument("index: unknown mode " + mode_);
 					}
 				}
-				format_map output_formats(const format_map&) override
+				format_map output_formats(const format_map&, const data&) override
 				{
 					return {};
 				}

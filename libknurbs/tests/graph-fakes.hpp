@@ -122,8 +122,6 @@ namespace fakes_detail {
 		std::string                 pick_   = "a";
 		bool                        throw_  = false;
 		std::int64_t                fps_    = 60;
-		std::string                 wants_; // the format name wanted on every input; empty: the offered one
-		std::string                 wants_port_; // when set, `wants` applies to this input only
 
 		public:
 		explicit fake_instance(std::shared_ptr<fake_stats> s) : stats_(std::move(s)) {}
@@ -135,8 +133,6 @@ namespace fakes_detail {
 			assign(pick_, string_or(settings, "pick", "a"));
 			assign(throw_, bool_or(settings, "throw", false));
 			assign(fps_, int_or(settings, "fps", 60));
-			assign(wants_, string_or(settings, "wants", ""));
-			assign(wants_port_, string_or(settings, "wants-port", ""));
 		}
 		template<class T, class U>
 		static void assign(T& field, U&& v)
@@ -145,12 +141,24 @@ namespace fakes_detail {
 				field = std::forward<U>(v);
 			}
 		}
-		ref<knurbs::graph::format> wanted_format(std::string_view key, const ref<knurbs::graph::format>& offered) override
+		// The format name wanted on the inputs (setting `wants`; empty: the offered one), and the one reported for the
+		// outputs (setting `format`), for the settings a plan is compiled with.
+		virtual std::string wants_of(const knurbs::data& settings) const
 		{
-			if (wants_.empty() || !offered || (!wants_port_.empty() && key != wants_port_)) {
+			return string_or(settings, "wants", "");
+		}
+		virtual std::string format_of(const knurbs::data& settings) const
+		{
+			return string_or(settings, "format", "rgba");
+		}
+		ref<knurbs::graph::format> wanted_format(std::string_view key, const ref<knurbs::graph::format>& offered, const knurbs::data& settings) override
+		{
+			auto wants = wants_of(settings);
+			auto port  = string_or(settings, "wants-port", "");
+			if (wants.empty() || !offered || (!port.empty() && key != port)) {
 				return offered;
 			}
-			return knurbs::make<fake_format>(std::string(offered->type()), wants_);
+			return knurbs::make<fake_format>(std::string(offered->type()), wants);
 		}
 		void activate() override
 		{
@@ -163,6 +171,10 @@ namespace fakes_detail {
 		ref<knurbs::graph::format> fmt(std::string type) const
 		{
 			return knurbs::make<fake_format>(std::move(type), format_);
+		}
+		ref<knurbs::graph::format> fmt(std::string type, const knurbs::data& settings) const
+		{
+			return knurbs::make<fake_format>(std::move(type), format_of(settings));
 		}
 		knurbs::graph::value make_value(int v, std::string type) const
 		{
@@ -205,9 +217,9 @@ class fake_source final : public fakes_detail::fake_type {
 
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context&) override
 		{
@@ -234,13 +246,13 @@ class fake_add final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map& inputs) override
+		format_map output_formats(const format_map& inputs, const knurbs::data& settings) override
 		{
 			// Passes the format of its input on.
 			if (auto in = inputs.find("in"); in != inputs.end() && in->second) {
 				return {{"out", in->second}};
 			}
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context& ctx) override
 		{
@@ -267,9 +279,9 @@ class fake_mix final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context& ctx) override
 		{
@@ -307,9 +319,9 @@ class fake_scene final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"video", fmt("video-cpu")}, {"audio", fmt("audio")}};
+			return {{"video", fmt("video-cpu", settings)}, {"audio", fmt("audio", settings)}};
 		}
 		value_map process(process_context& ctx) override
 		{
@@ -350,7 +362,7 @@ class fake_sink final : public fakes_detail::fake_type {
 
 		public:
 		instance(std::shared_ptr<fake_stats> s, std::shared_ptr<fake_record> r) : fake_instance(std::move(s)), record_(std::move(r)) {}
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data&) override
 		{
 			return {};
 		}
@@ -391,9 +403,9 @@ class fake_switch final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		std::vector<std::string> active_inputs(const tick_info&) const override
 		{
@@ -425,9 +437,9 @@ class fake_throw final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context& ctx) override
 		{
@@ -463,9 +475,9 @@ class fake_wait final : public fakes_detail::fake_type {
 		instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::latch> g, std::shared_ptr<std::atomic<int>> d)
 			: fake_instance(std::move(s)), gate_(std::move(g)), delay_ms_(std::move(d))
 		{}
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context& ctx) override
 		{
@@ -504,12 +516,19 @@ class fake_convert final : public fakes_detail::fake_type {
 		void update(const knurbs::data& settings) override
 		{
 			fake_instance::update(settings);
-			format_ = fakes_detail::string_or(settings, "format", "hdr");
-			wants_  = fakes_detail::string_or(settings, "wants", "rgba");
+			format_ = format_of(settings);
 		}
-		format_map output_formats(const format_map&) override
+		std::string wants_of(const knurbs::data& settings) const override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return fakes_detail::string_or(settings, "wants", "rgba");
+		}
+		std::string format_of(const knurbs::data& settings) const override
+		{
+			return fakes_detail::string_or(settings, "format", "hdr");
+		}
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
+		{
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context& ctx) override
 		{
@@ -561,9 +580,9 @@ class fake_wrong_type final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt("video-cpu")}};
+			return {{"out", fmt("video-cpu", settings)}};
 		}
 		value_map process(process_context&) override
 		{
@@ -613,9 +632,9 @@ class fake_const final : public fakes_detail::fake_type {
 			fake_instance::update(settings);
 			type_ = fakes_detail::string_or(settings, "type", "int");
 		}
-		format_map output_formats(const format_map&) override
+		format_map output_formats(const format_map&, const knurbs::data& settings) override
 		{
-			return {{"out", fmt(type_)}};
+			return {{"out", fmt(fakes_detail::string_or(settings, "type", "int"), settings)}};
 		}
 		value_map process(process_context&) override
 		{
@@ -644,7 +663,7 @@ class fake_num_add final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		format_map output_formats(const format_map& inputs) override
+		format_map output_formats(const format_map& inputs, const knurbs::data&) override
 		{
 			for (auto& [key, f] : inputs) {
 				if (f) {
@@ -692,7 +711,7 @@ namespace fakes_detail {
 	class null_instance final : public fake_instance {
 		public:
 		using fake_instance::fake_instance;
-		knurbs::graph::format_map output_formats(const knurbs::graph::format_map&) override
+		knurbs::graph::format_map output_formats(const knurbs::graph::format_map&, const knurbs::data&) override
 		{
 			return {};
 		}

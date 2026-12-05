@@ -55,9 +55,9 @@ namespace {
 				fake_instance::update(settings);
 				value_ = static_cast<int>(fakes_detail::int_or(settings, "value", 0));
 			}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			value_map process(process_context&) override
 			{
@@ -96,7 +96,7 @@ namespace {
 			instance(std::shared_ptr<iteration_record> r, const data& settings)
 				: record_(std::move(r)), iteration_(static_cast<int>(fakes_detail::int_or(settings, "repeat-iteration", -1)))
 			{}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data&) override
 			{
 				return {};
 			}
@@ -135,9 +135,9 @@ namespace {
 		class instance final : public fakes_detail::fake_instance {
 			public:
 			using fake_instance::fake_instance;
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			value_map process(process_context& ctx) override
 			{
@@ -168,7 +168,7 @@ namespace {
 	class hold final : public fakes_detail::fake_type {
 		class instance final : public node_instance {
 			public:
-			format_map output_formats(const format_map& inputs) override
+			format_map output_formats(const format_map& inputs, const data&) override
 			{
 				auto it = inputs.find("in");
 				return it == inputs.end() ? format_map{} : format_map{{"out", it->second}};

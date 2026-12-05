@@ -84,6 +84,47 @@ namespace {
 		}
 	};
 
+	// in (optional) -> out (video-cpu). Its formats come from the settings it is asked with (`format` for the output, `wants` for the
+	// input, empty: the offered one), never from update(), which does nothing.
+	constexpr const char* settings_formats_id = "com.example.settings-formats";
+	class settings_formats final : public fakes_detail::fake_type {
+		class instance final : public node_instance {
+			public:
+			void       update(const knurbs::data&) override {}
+			format_map output_formats(const format_map&, const knurbs::data& settings) override
+			{
+				return {{"out", knurbs::make<fake_format>("video-cpu", fakes_detail::string_or(settings, "format", "rgba"))}};
+			}
+			ref<format> wanted_format(std::string_view, const ref<format>& offered, const knurbs::data& settings) override
+			{
+				auto wants = fakes_detail::string_or(settings, "wants", "");
+				return wants.empty() || !offered ? offered : knurbs::make<fake_format>(std::string(offered->type()), wants);
+			}
+			value_map process(process_context&) override
+			{
+				return {};
+			}
+		};
+
+		public:
+		settings_formats() : fake_type(settings_formats_id, fakes_detail::pipeline_id) {}
+		port_set ports(const knurbs::data&) const override
+		{
+			return {{fakes_detail::single({port_decl{"in", type_expr{"video-cpu", {}, {}}, false}}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const knurbs::data&) const override
+		{
+			return knurbs::make<instance>();
+		}
+	};
+
+	ref<knurbs::data> settings_of(const char* key, const char* value)
+	{
+		auto d = knurbs::data::create();
+		d->set_string(key, value);
+		return d;
+	}
+
 	struct fixture {
 		ref<core>           c = core::create(core::options{"config", "cache"});
 		ref<graph>          g;
@@ -418,6 +459,33 @@ static void test_formats_through_previous_frame(void**)
 	assert_true(fmt->describe() == "video-cpu:rgba");
 }
 
+// Format resolution gets the settings of the snapshot being compiled: a changed setting of an existing instance shows
+// up in output_formats and wanted_format although nothing update()d the instance.
+static void test_formats_follow_compiled_settings(void**)
+{
+	fixture f;
+	f.c->registry().add(knurbs::make<settings_formats>());
+	auto src  = f.node(settings_formats_id, "format", "rgba");
+	auto sink = f.node(settings_formats_id, "wants", "rgba");
+	f.g->connect({src, "out"}, {sink, "in"});
+	auto p = f.compile_now();
+	assert_true(p->disabled().empty());
+	assert_true(p->output_format({src, "out"})->describe() == "video-cpu:rgba");
+
+	f.g->set_settings(src, settings_of("format", "hdr"));
+	f.g->set_settings(sink, settings_of("wants", "hdr"));
+	p = f.compile_now();
+	assert_true(p->disabled().empty());
+	assert_true(p->mismatches().empty());
+	assert_true(p->output_format({src, "out"})->describe() == "video-cpu:hdr");
+
+	// Only the sink changes back: it now wants rgba, which the source does not give.
+	f.g->set_settings(sink, settings_of("wants", "rgba"));
+	p = f.compile_now();
+	assert_int_equal(p->mismatches().size(), 1);
+	assert_true(p->mismatches()[0].wanted->describe() == "video-cpu:rgba");
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -436,6 +504,7 @@ int main()
 		cmocka_unit_test(test_insert_conversions_wire_changed_meanwhile),
 		cmocka_unit_test(test_mismatch_through_previous_frame),
 		cmocka_unit_test(test_formats_through_previous_frame),
+		cmocka_unit_test(test_formats_follow_compiled_settings),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

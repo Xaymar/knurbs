@@ -370,7 +370,7 @@ namespace knurbs::graph {
 			const char*                  stage = "wanted_format";
 			try {
 				for (auto& [key, fmt] : offered) {
-					ref<format> wanted = inst->wanted_format(key, fmt);
+					ref<format> wanted = inst->wanted_format(key, fmt, *nodes[n].settings);
 					if (wanted && !wanted->equals(*fmt)) {
 						found.push_back({endpoint{nodes[n].id, key}, fmt, wanted});
 					}
@@ -397,7 +397,7 @@ namespace knurbs::graph {
 
 			format_map produced;
 			try {
-				produced = inst->output_formats(offered);
+				produced = inst->output_formats(offered, *nodes[n].settings);
 				for (auto& [key, fmt] : produced) {
 					auto o = std::ranges::find(info[n].outputs, key, &output_info::key);
 					if (o == info[n].outputs.end() || !fmt || o->type.empty() || fmt->type() == o->type) {

@@ -123,7 +123,7 @@ namespace {
 			instance(std::string name, std::shared_ptr<event_log> events, std::shared_ptr<checker> check)
 				: name_(std::move(name)), events_(std::move(events)), check_(std::move(check))
 			{}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data&) override
 			{
 				return {{"out", knurbs::make<fake_format>("video-cpu", "rgba")}};
 			}
@@ -190,9 +190,9 @@ namespace {
 					throw std::runtime_error("bad update");
 				}
 			}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			std::vector<std::string> active_inputs(const tick_info&) const override
 			{
@@ -229,9 +229,9 @@ namespace {
 
 			public:
 			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::atomic<int>> leaked) : fake_instance(std::move(s)), leaked_(std::move(leaked)) {}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			std::vector<std::string> active_inputs(const tick_info&) const override
 			{

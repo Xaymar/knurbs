@@ -45,9 +45,9 @@ namespace {
 
 			public:
 			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<overlap_state> o) : fake_instance(std::move(s)), shared_(std::move(o)) {}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			value_map process(process_context&) override
 			{

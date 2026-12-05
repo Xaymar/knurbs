@@ -59,9 +59,9 @@ namespace {
 					++life_->destroyed_on_queue;
 				}
 			}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			void deactivate() override
 			{
@@ -97,9 +97,9 @@ namespace {
 
 			public:
 			instance(std::shared_ptr<fake_stats> s, timestamp from) : fake_instance(std::move(s)), from_(from) {}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			value_map process(process_context& ctx) override
 			{
@@ -133,9 +133,9 @@ namespace {
 
 			public:
 			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::latch> g) : fake_instance(std::move(s)), gate_(std::move(g)) {}
-			format_map output_formats(const format_map&) override
+			format_map output_formats(const format_map&, const data& settings) override
 			{
-				return {{"out", fmt("video-cpu")}};
+				return {{"out", fmt("video-cpu", settings)}};
 			}
 			value_map process(process_context&) override
 			{

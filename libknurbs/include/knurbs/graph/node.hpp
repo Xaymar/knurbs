@@ -109,9 +109,11 @@ namespace knurbs::graph {
 	// The running state of one node of a graph.
 	class KNURBS_API node_instance : public object {
 		public:
-		virtual void       update(const data& /*settings*/) {}
-		virtual format_map output_formats(const format_map& inputs) = 0;
-		virtual ref<format> wanted_format(std::string_view /*input*/, const ref<format>& offered)
+		virtual void update(const data& /*settings*/) {}
+		// Format resolution while a plan is compiled, for the settings of that plan: the instance may still run under
+		// an older plan meanwhile (with other settings), so these must not change its state.
+		virtual format_map  output_formats(const format_map& inputs, const data& settings) = 0;
+		virtual ref<format> wanted_format(std::string_view /*input*/, const ref<format>& offered, const data& /*settings*/)
 		{
 			return offered;
 		}
