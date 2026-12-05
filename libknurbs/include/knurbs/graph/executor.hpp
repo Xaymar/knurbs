@@ -29,8 +29,9 @@ namespace knurbs::graph {
 	// request for a (node, timestamp) that another thread is evaluating waits for that evaluation.
 	//
 	// A node that breaks cycles (previous-frame) sees, as its inputs at time t, what its producers output at their
-	// latest evaluation before t; on its first tick, and on the first tick after its instance was recreated, it sees
-	// no inputs and gives the fallback value.
+	// latest evaluation before t; on its first tick, on the first tick after its instance was recreated, and on the
+	// first tick of a plan in which an input's producer (its instance, settings or upstream) or the format on that wire
+	// changed, it sees no value for that input and gives the fallback value. Other edits keep what it captured.
 	//
 	// Parallel branches: the nodes of one dependency level of the schedule (plan::independent_groups) run concurrently
 	// on the workers and on the thread that called tick(), which takes part instead of only waiting; the next level

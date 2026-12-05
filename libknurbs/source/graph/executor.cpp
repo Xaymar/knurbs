@@ -282,7 +282,9 @@ namespace knurbs::graph {
 				}
 			}
 
-			// The values of the producers of breakers are captured after every evaluation.
+			// The values of the producers of breakers are captured after every evaluation. A breaker takes only what
+			// was captured from the source its plan has: after a recompile that changed the producer (its result
+			// generation) or the format on the wire, it starts over with the fallback; other edits keep its trail.
 			for (auto& [id, n] : result->nodes) {
 				if (!n->breaks_cycles) {
 					continue;
@@ -290,7 +292,10 @@ namespace knurbs::graph {
 				for (auto& in : n->inputs) {
 					auto producer = result->nodes.find(in.node);
 					if (producer != result->nodes.end()) {
-						producer->second->captures.push_back({in.port, n->state, n->holder, in.key});
+						auto        f      = impl.formats.find({in.node, in.port});
+						std::string source = std::format("{}.{}@{}:{}", in.node.to_string(), in.port, producer->second->result_gen, f != impl.formats.end() && f->second ? f->second->describe() : std::string());
+						n->capture_sources.insert_or_assign(in.key, source);
+						producer->second->captures.push_back({in.port, n->state, n->holder, in.key, std::move(source)});
 					}
 				}
 			}
@@ -846,10 +851,18 @@ namespace knurbs::graph {
 			reconcile(*n.state, n.holder, trash);
 			value_map result;
 			for (auto& [key, list] : n.state->captures) {
-				// The latest capture before `t`; the list is sorted by time.
+				auto source = n.capture_sources.find(key);
+				if (source == n.capture_sources.end()) {
+					continue; // the input is not connected in this plan
+				}
+				// The latest capture before `t` from the source this plan has; the list is sorted by time.
 				auto it = std::ranges::lower_bound(list, t, {}, &capture::time);
-				if (it != list.begin()) {
-					result.insert_or_assign(key, std::prev(it)->v);
+				while (it != list.begin()) {
+					--it;
+					if (it->source == source->second) {
+						result.insert_or_assign(key, it->v);
+						break;
+					}
 				}
 			}
 			return result;
@@ -892,8 +905,9 @@ namespace knurbs::graph {
 				auto  at   = std::ranges::lower_bound(list, t, {}, &capture::time);
 				if (at != list.end() && at->time == t) {
 					trash.values.push_back(std::exchange(at->v, std::move(v)));
+					at->source = c.source;
 				} else {
-					list.insert(at, capture{t, std::move(v)});
+					list.insert(at, capture{t, std::move(v), c.source});
 				}
 				while (list.size() > history_) {
 					trash.values.push_back(std::move(list.front().v));

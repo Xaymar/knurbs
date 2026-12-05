@@ -41,10 +41,11 @@ namespace knurbs::graph::detail {
 		value_map     outputs;
 	};
 
-	// A value an input of a cycle-breaking node had at one time.
+	// A value an input of a cycle-breaking node had at one time, and where it came from (see capture_target::source).
 	struct capture {
-		timestamp time;
-		value     v;
+		timestamp   time;
+		value       v;
+		std::string source;
 	};
 
 	// What the executor keeps about one node across plans.
@@ -118,6 +119,9 @@ namespace knurbs::graph::detail {
 		ref<node_runtime>  breaker;
 		ref<instance_holder> breaker_instance;
 		std::string        input;
+		// The producer's output, its result generation and the wire's resolved format in the plan: the breaker only
+		// takes captures whose source is the one its own plan has for the input.
+		std::string source;
 	};
 
 	// One node of a prepared plan: its instance, wiring and persistent state. What dispatch() holds for a call.
@@ -140,6 +144,8 @@ namespace knurbs::graph::detail {
 		ref<log::logger>            logger;
 		std::vector<input_source>   inputs;
 		std::vector<capture_target> captures;
+		// Of a node that breaks cycles: per input key, the source of the captures it takes (capture_target::source).
+		std::map<std::string, std::string, std::less<>> capture_sources;
 	};
 
 	struct root_run {

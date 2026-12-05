@@ -535,6 +535,44 @@ static void test_breaker_recreated_starts_over(void**)
 	assert_true(seen == std::vector<int>({0, 1, 2, 0, 4}));
 }
 
+// A recompile that changes what feeds a previous-frame node (here the format of its producer) starts it over: its
+// first tick on the new plan gives the fallback. An edit elsewhere keeps its trail.
+static void test_previous_frame_recompile(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    pfs = data::create();
+	pfs->set_string("type", "video-cpu");
+	auto prev  = f.node(previous_frame_id, pfs);
+	auto snk   = f.sink();
+	auto other = f.node(source_id); // not connected
+	f.g->connect({src, "out"}, {prev, "in"});
+	f.g->connect({prev, "out"}, {snk, "in"});
+	f.compile_now();
+	for (std::int64_t k = 0; k < 3; ++k) {
+		f.exec->tick(snk, at(60, k));
+	}
+	assert_int_equal(payload(f.exec->result({prev, "out"}, at(60, 2))), 2); // the source counts its runs from 1
+
+	// An unrelated edit: the trail continues.
+	auto os = data::create();
+	os->set_string("format", "hdr");
+	f.g->set_settings(other, os);
+	f.compile_now();
+	f.exec->tick(snk, at(60, 3));
+	assert_int_equal(payload(f.exec->result({prev, "out"}, at(60, 3))), 3);
+
+	// The producer's format changes: the first tick of the new plan gives the fallback.
+	auto ss = data::create();
+	ss->set_string("format", "hdr");
+	f.g->set_settings(src, ss);
+	f.compile_now();
+	f.exec->tick(snk, at(60, 4));
+	assert_null(f.exec->result({prev, "out"}, at(60, 4)).payload.get());
+	f.exec->tick(snk, at(60, 5));
+	assert_int_equal(payload(f.exec->result({prev, "out"}, at(60, 5))), 5);
+}
+
 static void test_timings(void**)
 {
 	fixture f;
@@ -877,6 +915,7 @@ int main()
 		cmocka_unit_test(test_concurrent_roots_same_time),
 		cmocka_unit_test(test_previous_frame_feedback),
 		cmocka_unit_test(test_previous_frame_first_tick_fallback),
+		cmocka_unit_test(test_previous_frame_recompile),
 		cmocka_unit_test(test_breaker_recreated_starts_over),
 		cmocka_unit_test(test_timings),
 		cmocka_unit_test(test_result_history),
