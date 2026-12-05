@@ -814,6 +814,32 @@ static void test_set_plan_logs_outside_locks(void**)
 	state->p    = {};
 }
 
+// A collect node gathers the items of the slots it has, whatever its setting `count` says.
+static void test_collect_uses_its_slots(void**)
+{
+	fixture f;
+	auto    cs = data::create();
+	cs->set_int("count", 5);
+	cs->set_string("type", "video-cpu");
+	auto a   = f.with_int(value_id, "value", 1);
+	auto b   = f.with_int(value_id, "value", 2);
+	auto col = f.node("com.xaymar.knurbs.graph.collect", cs);
+	auto idx = f.node(index_id);
+	auto rec = f.node(gpu_record_id);
+	f.g->connect({a, "out"}, {col, "items.0"});
+	f.g->connect({b, "out"}, {col, "items.1"});
+	f.g->connect({col, "out"}, {idx, "list"});
+	f.g->connect({idx, "out"}, {rec, "in"});
+	f.compile_now();
+
+	f.exec->tick(rec, 0);
+	auto* items = dynamic_cast<value_list*>(f.exec->result({col, "out"}, 0).payload.get());
+	assert_non_null(items);
+	assert_int_equal(items->size(), 2);
+	assert_int_equal(payload(items->at(0)), 1);
+	assert_int_equal(payload(items->at(1)), 2);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -834,6 +860,7 @@ int main()
 		cmocka_unit_test(test_slot_settings_from_plan),
 		cmocka_unit_test(test_repeat_carried_chain_value),
 		cmocka_unit_test(test_repeat_collect_and_index_values),
+		cmocka_unit_test(test_collect_uses_its_slots),
 		cmocka_unit_test(test_repeat_reverse_iteration_values),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);

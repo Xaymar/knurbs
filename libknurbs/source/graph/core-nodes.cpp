@@ -1,6 +1,10 @@
 #include "core-nodes.hpp"
 
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <string>
+#include <utility>
 #include <string_view>
 #include <vector>
 
@@ -177,26 +181,36 @@ namespace knurbs::graph::detail {
 		};
 
 		// Gathers the items of the slots of its group `items` into a list, in slot order. Made by repeat expansion for
-		// the collected outputs; the setting `type` is the type of the items, `count` the number of slots.
+		// the collected outputs; the setting `type` is the type of the items.
 		class collect_type final : public node_type {
 			class instance final : public node_instance {
-				std::int64_t count_ = 0;
-
 				public:
-				void update(const data& settings) override
-				{
-					count_ = settings.has("count") ? settings.get_int("count") : 0;
-				}
 				format_map output_formats(const format_map&, const data&) override
 				{
 					return {};
 				}
+				// One item per slot: every slot's input is required, so each one is among the inputs (the list is as
+				// long as the slots are, whatever the settings say).
 				value_map process(process_context& ctx) override
 				{
+					std::vector<std::pair<std::uint64_t, value>> found;
+					for (auto& [key, v] : ctx.inputs()) {
+						std::string_view rest = key;
+						if (!rest.starts_with("items.")) {
+							continue;
+						}
+						rest.remove_prefix(6);
+						std::uint64_t slot = 0;
+						auto [end, ec]     = std::from_chars(rest.data(), rest.data() + rest.size(), slot);
+						if (ec == std::errc() && end == rest.data() + rest.size()) {
+							found.emplace_back(slot, v);
+						}
+					}
+					std::ranges::sort(found, {}, &std::pair<std::uint64_t, value>::first);
 					std::vector<value> items;
-					for (std::int64_t i = 0; i < count_; ++i) {
-						auto it = ctx.inputs().find("items." + std::to_string(i));
-						items.push_back(it != ctx.inputs().end() ? it->second : value{});
+					items.reserve(found.size());
+					for (auto& [slot, v] : found) {
+						items.push_back(std::move(v));
 					}
 					return {{"out", value{value_list::create(std::move(items)), {}}}};
 				}
@@ -229,11 +243,9 @@ namespace knurbs::graph::detail {
 				out.outputs = {port_decl{"out", type_expr{"video-list", {}, {}}, true}};
 				return {{items, out}};
 			}
-			ref<node_instance> create(const data& settings) const override
+			ref<node_instance> create(const data&) const override
 			{
-				auto inst = make<instance>();
-				inst->update(settings);
-				return inst;
+				return make<instance>();
 			}
 		};
 

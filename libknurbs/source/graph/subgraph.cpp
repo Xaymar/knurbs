@@ -93,7 +93,6 @@ namespace knurbs::graph::detail {
 					r.type_version = t->version();
 				}
 				r.settings = data::create();
-				r.settings->set_int("count", static_cast<std::int64_t>(count));
 				r.settings->set_string("type", c.type);
 				for (std::uint64_t i = 0; i < count; ++i) {
 					r.slots.push_back({uuid::derive(repeat_.id, base + "/slot/" + std::to_string(i)), "items", data::create()});
