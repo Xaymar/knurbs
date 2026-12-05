@@ -250,6 +250,12 @@ namespace knurbs::graph::detail {
 		std::mutex                           stop_lock_; // serialises joining
 		std::uint32_t                        worker_count_ = 0;
 		std::vector<std::jthread>            workers_;
+		std::vector<std::thread::id>         worker_ids_;          // written once, in the constructor
+		std::uint32_t                        running_workers_ = 0; // guarded by pool_lock_
+		std::condition_variable              workers_gone_;        // running_workers_ reached 0
+		bool                                 delete_on_exit_ = false; // the last release ran on a worker (pool_lock_)
+
+		bool on_worker() const noexcept;
 
 		void worker_main(std::uint32_t index);
 		// Runs `nodes` (all of one level) on the workers and the calling thread, and returns their outputs.

@@ -633,6 +633,67 @@ static void test_concurrent_set_plan(void**)
 	assert_int_equal(bad, 0);
 }
 
+// The last reference to the executor may go away on one of its own workers (here in recompile_needed).
+static void test_last_release_on_worker(void**)
+{
+	auto              holder   = std::make_shared<ref<executor>>();
+	auto              go       = std::make_shared<std::latch>(1);
+	auto              released = std::make_shared<std::atomic<bool>>(false);
+	executor::options opts;
+	opts.recompile_needed = [holder, go, released] {
+		go->wait();
+		ref<executor> last = std::move(*holder);
+		last               = {};
+		*released          = true;
+	};
+	fixture f(std::move(opts));
+	auto    src = f.node(reporter_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now();
+	for (int k = 0; k <= 4; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	*holder = f.exec;
+	knurbs::weak<executor> watch(f.exec);
+	f.exec = {};
+	assert_false(watch.expired());
+	go->count_down();
+	assert_true(wait_for([&] { return released->load(); }));
+	assert_true(watch.expired());
+	// The worker deletes the executor once it is back from the callback.
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	f.c->destruction_queue()->flush();
+}
+
+// stop() called on a worker does not join that worker.
+static void test_stop_on_worker(void**)
+{
+	auto              holder  = std::make_shared<knurbs::weak<executor>>();
+	auto              stopped = std::make_shared<std::atomic<bool>>(false);
+	executor::options opts;
+	opts.recompile_needed = [holder, stopped] {
+		if (auto e = holder->lock()) {
+			e->stop();
+		}
+		*stopped = true;
+	};
+	fixture f(std::move(opts));
+	*holder  = knurbs::weak<executor>(f.exec);
+	auto src = f.node(reporter_id);
+	auto snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now();
+	for (int k = 0; k <= 4; ++k) {
+		f.exec->tick(snk, at(k));
+	}
+	assert_true(wait_for([&] { return stopped->load(); }));
+	// Ticks still work, on the calling thread.
+	f.exec->tick(snk, at(5));
+	assert_int_equal(f.recorded().size(), 6);
+	f.exec = {};
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -648,6 +709,8 @@ int main()
 		cmocka_unit_test(test_recompile_needed_throw_caught),
 		cmocka_unit_test(test_format_change_after_stop),
 		cmocka_unit_test(test_concurrent_set_plan),
+		cmocka_unit_test(test_last_release_on_worker),
+		cmocka_unit_test(test_stop_on_worker),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

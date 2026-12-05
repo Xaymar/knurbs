@@ -109,7 +109,9 @@ namespace knurbs::graph {
 		value result(const endpoint& output, timestamp t) const;
 
 		// Joins the workers; ticks that are running finish on their calling threads. Idempotent; also called by the last
-		// release. Later ticks run on the calling thread alone.
+		// release. Later ticks run on the calling thread alone. Called on a worker (from recompile_needed, or from plugin
+		// code a worker runs), it does not join that worker, which leaves once it is back from the call; when the last
+		// release happens there, that worker deletes the executor then.
 		void stop() noexcept;
 
 		struct node_timing {

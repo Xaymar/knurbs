@@ -237,14 +237,34 @@ namespace knurbs::graph {
 			}
 			worker_count_ = count;
 			workers_.reserve(count);
+			worker_ids_.reserve(count);
+			// The workers take pool_lock_ before they look at anything else.
+			std::lock_guard guard(pool_lock_);
 			for (std::uint32_t i = 0; i < count; ++i) {
 				workers_.emplace_back([this, i] { worker_main(i); });
+				worker_ids_.push_back(workers_.back().get_id());
+				++running_workers_;
 			}
+		}
+
+		bool executor_impl::on_worker() const noexcept
+		{
+			return std::ranges::contains(worker_ids_, std::this_thread::get_id());
 		}
 
 		void executor_impl::destroy() noexcept
 		{
 			stop();
+			std::unique_lock guard(pool_lock_);
+			if (on_worker()) {
+				// The last reference went away on a worker (in a callback or a destructor it ran): that worker cannot
+				// be joined from here. It deletes the executor once it is back in its loop and leaves it.
+				delete_on_exit_ = true;
+				return;
+			}
+			// A worker that stop() could not join (it was called on that worker) may still be on its way out.
+			workers_gone_.wait(guard, [&] { return running_workers_ == 0; });
+			guard.unlock();
 			delete this;
 		}
 
@@ -684,6 +704,10 @@ namespace knurbs::graph {
 
 		void executor_impl::worker_main(std::uint32_t index)
 		{
+			{
+				// Wait for the constructor to finish (it holds pool_lock_).
+				std::lock_guard guard(pool_lock_);
+			}
 			thread::set_current_name("knurbs-graph-" + std::to_string(index));
 			for (;;) {
 				std::shared_ptr<level_job>         job;
@@ -692,7 +716,7 @@ namespace knurbs::graph {
 					std::unique_lock guard(pool_lock_);
 					pool_wake_.wait(guard, [&] { return stopping_ || !queue_.empty() || !tasks_.empty(); });
 					if (stopping_) {
-						return;
+						break;
 					}
 					// Ticks wait for level jobs; other tasks come after them.
 					if (!queue_.empty()) {
@@ -710,6 +734,17 @@ namespace knurbs::graph {
 				} else {
 					task();
 				}
+			}
+			bool last = false;
+			{
+				std::lock_guard guard(pool_lock_);
+				--running_workers_;
+				last = delete_on_exit_;
+				workers_gone_.notify_all();
+			}
+			if (last) {
+				// The last release ran on this worker; stop() detached it, and nobody else touches the executor now.
+				delete this;
 			}
 		}
 
@@ -993,7 +1028,16 @@ namespace knurbs::graph {
 				recompile_scheduled_ = false;
 			}
 			pool_wake_.notify_all();
-			// Ticks that are running finish on their own threads; the jthreads join here.
+			// Ticks that are running finish on their own threads; the workers are joined here, except the one this is
+			// called on (from a callback or a destructor it runs): it leaves its loop once it is back there.
+			const auto self = std::this_thread::get_id();
+			for (auto& w : workers_) {
+				if (w.get_id() == self) {
+					w.detach();
+				} else if (w.joinable()) {
+					w.join();
+				}
+			}
 			workers_.clear();
 		}
 
