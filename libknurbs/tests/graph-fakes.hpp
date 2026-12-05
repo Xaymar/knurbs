@@ -52,6 +52,7 @@ class fake_payload final : public knurbs::object {
 // Call counters, shared between a fake node type and the instances it creates.
 struct fake_stats {
 	std::atomic<int> process{0};
+	std::atomic<int> update{0};
 	std::atomic<int> activate{0};
 	std::atomic<int> deactivate{0};
 };
@@ -118,6 +119,7 @@ namespace fakes_detail {
 		explicit fake_instance(std::shared_ptr<fake_stats> s) : stats_(std::move(s)) {}
 		void update(const knurbs::data& settings) override
 		{
+			++stats_->update;
 			format_ = string_or(settings, "format", "rgba");
 			add_    = int_or(settings, "add", 0);
 			pick_   = string_or(settings, "pick", "a");

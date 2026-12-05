@@ -13,10 +13,10 @@
 
 namespace knurbs::graph::detail {
 
-	// Exported for the tests, which drive acquire() directly.
-	class KNURBS_API instance_store_impl final : public instance_store {
+	class instance_store_impl final : public instance_store {
 		struct entry {
 			std::string        type_id;
+			ref<node_type>     type; // the type the instance came from; a replaced type invalidates the instance
 			std::string        settings_json; // the settings the instance was last given
 			ref<node_instance> instance;
 		};
@@ -26,10 +26,10 @@ namespace knurbs::graph::detail {
 
 		public:
 		ref<node_instance> find(node_id node) const;
-		// The instance of `node`: created from `type` when new or when the type ID changed, and update()d when
+		// The instance of `node`: created from `type` when new or when the type ID or the registered type changed, and update()d when
 		// `settings` differ from the last ones seen. Calls into plugin code outside the lock; may throw what the
 		// plugin throws (the entry is then left as it was).
-		ref<node_instance> acquire(node_id node, std::string_view type_id, const node_type& type, const data& settings);
+		ref<node_instance> acquire(node_id node, std::string_view type_id, const ref<node_type>& type, const data& settings);
 	};
 
 } // namespace knurbs::graph::detail

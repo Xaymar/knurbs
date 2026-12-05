@@ -8,7 +8,6 @@
 #include "knurbs/graph/compiler.hpp"
 #include "knurbs/graph/graph.hpp"
 
-#include "instance-store.hpp"
 #include "graph-fakes.hpp"
 #include "test.hpp"
 
@@ -184,42 +183,61 @@ static void test_unconnected_required_input_disables(void**)
 
 static void test_instances_survive_recompile(void**)
 {
-	fixture f;
-	auto    add = f.node(add_id, add_settings(1));
-	auto    src = f.node(source_id);
-	f.g->connect({src, "out"}, {add, "in"});
-	f.compile_now();
-	auto first = f.store->find(add);
+	auto c        = core::create(core::options{"config", "cache"});
+	auto add_type = knurbs::make<fake_add>();
+	c->registry().add(add_type);
+	c->registry().add(knurbs::make<fake_source>());
+	auto g     = graph::create(c, fakes_detail::pipeline_id);
+	auto store = instance_store::create();
+	auto add   = g->add_node(add_id, add_settings(1));
+	auto src   = g->add_node(source_id, knurbs::data::create());
+	g->connect({src, "out"}, {add, "in"});
+	compile(*g->snapshot(), c->registry(), *store);
+	auto first = store->find(add);
 	assert_non_null(first.get());
 	assert_int_equal(added_by(first), 1);
+	int updates = add_type->stats->update; // create() applies the settings once
 
-	// Unrelated edit: same instance, still the old settings.
-	f.node(source_id);
-	f.compile_now();
-	assert_true(f.store->find(add).get() == first.get());
-	assert_int_equal(added_by(first), 1);
+	// Unrelated edit: same instance, no update().
+	g->add_node(source_id, knurbs::data::create());
+	compile(*g->snapshot(), c->registry(), *store);
+	assert_true(store->find(add).get() == first.get());
+	assert_int_equal(add_type->stats->update, updates);
 
-	// Changed settings: same instance, updated.
-	f.g->set_settings(add, add_settings(7));
-	f.compile_now();
-	assert_true(f.store->find(add).get() == first.get());
+	// Changed settings: same instance, update() exactly once.
+	g->set_settings(add, add_settings(7));
+	compile(*g->snapshot(), c->registry(), *store);
+	assert_true(store->find(add).get() == first.get());
+	assert_int_equal(add_type->stats->update, updates + 1);
 	assert_int_equal(added_by(first), 7);
+
+	// Recompiling the same settings: no further update().
+	compile(*g->snapshot(), c->registry(), *store);
+	assert_int_equal(add_type->stats->update, updates + 1);
 }
 
 static void test_type_change_recreates_instance(void**)
 {
-	// A node's type cannot change through the graph, so the store is driven directly.
-	fixture            f;
-	auto               store = knurbs::make<detail::instance_store_impl>();
-	fake_add           add_type;
-	fake_source        source_type;
-	auto               settings = add_settings(3);
-	auto               id       = knurbs::uuid::generate();
-	auto               first    = store->acquire(id, "com.example.fake.add", add_type, *settings);
-	assert_true(store->acquire(id, "com.example.fake.add", add_type, *settings).get() == first.get());
-	auto second = store->acquire(id, "com.example.fake.source", source_type, *settings);
+	// The registered type behind a node's type ID is replaced (as when its module is reloaded): the instance of the old
+	// type must not be kept.
+	auto c = core::create(core::options{"config", "cache"});
+	c->registry().add(knurbs::make<fake_add>(), "m");
+	auto g     = graph::create(c, fakes_detail::pipeline_id);
+	auto store = instance_store::create();
+	auto node  = g->add_node(add_id, add_settings(3));
+	compile(*g->snapshot(), c->registry(), *store);
+	auto first = store->find(node);
+	assert_non_null(first.get());
+
+	compile(*g->snapshot(), c->registry(), *store);
+	assert_true(store->find(node).get() == first.get());
+
+	c->registry().remove_module("m");
+	c->registry().add(knurbs::make<fake_add>(), "m");
+	compile(*g->snapshot(), c->registry(), *store);
+	auto second = store->find(node);
+	assert_non_null(second.get());
 	assert_true(second.get() != first.get());
-	assert_true(store->find(id).get() == second.get());
 }
 
 int main()

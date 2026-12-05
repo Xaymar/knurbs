@@ -74,8 +74,6 @@ knurbs_add_test(test_uuid)
 knurbs_add_test(test_graph_model)
 knurbs_add_test(test_graph_typing)
 knurbs_add_test(test_graph_compile)
-# test_graph_compile drives the internal instance store
-target_include_directories(test_graph_compile PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../source/graph)
 knurbs_add_test(test_locale)
 # The test data is addressed by absolute path, not relative to the working directory
 target_compile_definitions(test_locale PRIVATE KNURBS_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")

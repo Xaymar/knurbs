@@ -194,7 +194,7 @@ namespace knurbs::graph {
 						ni.inputs.push_back({p.id, p.key, d ? d->required : true});
 					}
 				}
-				instances.acquire(rec.id, rec.type_id, *nt, *rec.settings);
+				instances.acquire(rec.id, rec.type_id, ni.type, *rec.settings);
 			} catch (const std::exception& e) {
 				ni.reason = "node type " + rec.type_id + " failed: " + e.what();
 			} catch (...) {

@@ -13,7 +13,7 @@ namespace knurbs::graph {
 			return it == entries_.end() ? ref<node_instance>() : it->second.instance;
 		}
 
-		ref<node_instance> instance_store_impl::acquire(node_id node, std::string_view type_id, const node_type& type, const data& settings)
+		ref<node_instance> instance_store_impl::acquire(node_id node, std::string_view type_id, const ref<node_type>& type, const data& settings)
 		{
 			std::string json = settings.to_json();
 
@@ -22,7 +22,7 @@ namespace knurbs::graph {
 			{
 				std::lock_guard lock(mutex_);
 				auto            it = entries_.find(node);
-				if (it != entries_.end() && it->second.type_id == type_id) {
+				if (it != entries_.end() && it->second.type_id == type_id && it->second.type.get() == type.get()) {
 					existing = it->second.instance;
 					changed  = it->second.settings_json != json;
 				}
@@ -40,9 +40,14 @@ namespace knurbs::graph {
 				return existing;
 			}
 
-			ref<node_instance> created = type.create(settings);
-			std::lock_guard    lock(mutex_);
-			entries_[node] = entry{std::string(type_id), std::move(json), created};
+			ref<node_instance> created = type->create(settings);
+			entry              replaced;
+			{
+				std::lock_guard lock(mutex_);
+				auto&           slot = entries_[node];
+				replaced             = std::move(slot); // destroyed after the lock is released
+				slot                 = entry{std::string(type_id), type, std::move(json), created};
+			}
 			return created;
 		}
 
