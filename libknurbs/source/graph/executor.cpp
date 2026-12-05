@@ -904,13 +904,17 @@ namespace knurbs::graph {
 
 		void executor_impl::stop() noexcept
 		{
-			std::lock_guard serial(stop_lock_);
+			// What nobody will run any more is released once every lock is gone: a level job may hold the last reference
+			// to a plan, whose instances (plugin code) are then released here.
+			std::deque<std::shared_ptr<level_job>>         jobs;
+			std::deque<knurbs::move_only_function<void()>> tasks;
+			std::lock_guard                                serial(stop_lock_);
 			{
 				std::lock_guard guard(pool_lock_);
 				stopping_ = true;
-				queue_.clear();
+				jobs.swap(queue_);
 				// Format changes not reported yet are dropped: nobody runs recompile_needed after stop().
-				tasks_.clear();
+				tasks.swap(tasks_);
 				recompile_pending_   = 0;
 				recompile_scheduled_ = false;
 			}

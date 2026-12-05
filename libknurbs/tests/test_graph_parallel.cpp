@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <latch>
 #include <memory>
 #include <thread>
@@ -78,6 +80,65 @@ namespace {
 		port_set ports(const data&) const override
 		{
 			return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, shared);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
+
+	constexpr const char* hook_id = "com.example.hook";
+
+	// What hook nodes share: process() reports a format change on its first call, and the destructor of an instance
+	// calls `on_destroy`.
+	struct hook_state {
+		std::atomic<bool>       reported{false};
+		std::mutex              lock;
+		std::function<void()>   on_destroy;
+	};
+
+	// Passes `in` on to `out`.
+	class hook final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<hook_state> shared_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<hook_state> h) : fake_instance(std::move(s)), shared_(std::move(h)) {}
+			~instance() override
+			{
+				std::function<void()> f;
+				{
+					std::lock_guard guard(shared_->lock);
+					f = shared_->on_destroy;
+				}
+				if (f) {
+					f();
+				}
+			}
+			format_map output_formats(const format_map&, const data& settings) override
+			{
+				return {{"out", fmt("video-cpu", settings)}};
+			}
+			value_map process(process_context& ctx) override
+			{
+				++stats_->process;
+				if (!shared_->reported.exchange(true)) {
+					ctx.report_format_change();
+				}
+				return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in"), "video-cpu")}};
+			}
+		};
+
+		public:
+		std::shared_ptr<hook_state> shared = std::make_shared<hook_state>();
+
+		hook() : fake_type(hook_id, fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
 		}
 		ref<node_instance> create(const data& settings) const override
 		{
@@ -341,6 +402,98 @@ static void test_worker_spawn_failure_throws(void**)
 #endif
 }
 
+// stop() drops the level jobs nobody took. The last one may hold the last reference to a plan, whose nodes' instances
+// are then released right there (the destruction queue is stopped): plugin code, which must not run under an
+// executor lock. Here the destructor of such an instance ticks the executor, with a level of two nodes.
+static void test_stop_releases_queued_jobs_outside_locks(void**)
+{
+	auto c     = core::create(core::options{"config", "cache"});
+	auto store = instance_store::create();
+	register_fakes(*c);
+	auto type = knurbs::make<hook>();
+	c->registry().add(type);
+	auto g = graph::create(c, fakes_detail::pipeline_id);
+
+	// The worker is kept busy in recompile_needed, so level jobs stay queued.
+	auto              entered = std::make_shared<std::atomic<bool>>(false);
+	auto              release = std::make_shared<std::latch>(1);
+	executor::options o;
+	o.workers          = 1;
+	o.recompile_needed = [entered, release] {
+		entered->store(true);
+		release->wait();
+	};
+	auto exec = executor::create(c, store, std::move(o));
+
+	auto src = g->add_node(source_id, data::create());
+	auto a   = g->add_node(hook_id, data::create());
+	auto s1  = data::create();
+	s1->set_int("add", 1);
+	auto b  = g->add_node(add_id, s1);
+	auto s2 = data::create();
+	s2->set_int("add", 2);
+	auto cc  = g->add_node(add_id, s2);
+	auto mix = g->add_node(mix_id, data::create());
+	auto snk = g->add_node(sink_id, data::create());
+	g->connect({src, "out"}, {a, "in"});
+	g->connect({src, "out"}, {b, "in"});
+	g->connect({src, "out"}, {cc, "in"});
+	g->connect({a, "out"}, {mix, "in.0"});
+	g->connect({b, "out"}, {mix, "in.1"});
+	g->connect({cc, "out"}, {mix, "in.2"});
+	g->connect({mix, "out"}, {snk, "in"});
+	exec->set_plan(compile(*g->snapshot(), c->registry(), *store));
+	exec->tick(snk, at(60, 0));
+	auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!entered->load() && std::chrono::steady_clock::now() < limit) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	assert_true(entered->load());
+	// The worker is busy: this tick's job for the level {a, b, cc} stays queued, holding the plan.
+	exec->tick(snk, at(60, 1));
+
+	// Instances are released inline from now on.
+	c->destruction_queue()->flush();
+	c->destruction_queue()->stop();
+	g->remove_node(a);
+	exec->set_plan(compile(*g->snapshot(), c->registry(), *store));
+	{
+		std::lock_guard guard(type->shared->lock);
+		type->shared->on_destroy = [exec, snk] {
+			try {
+				exec->tick(snk, at(60, 2));
+			} catch (...) {
+			}
+		};
+	}
+
+	auto stopped = std::make_shared<std::atomic<bool>>(false);
+	std::thread([exec, stopped] {
+		exec->stop();
+		stopped->store(true);
+	}).detach();
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	release->count_down();
+	limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!stopped->load() && std::chrono::steady_clock::now() < limit) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	if (!stopped->load()) {
+		fail_msg("stop() hung releasing a queued level job");
+	}
+	// The instance was released by stop(), and its tick ran.
+	auto& rec = *dynamic_cast<fake_sink&>(*c->registry().find(sink_id)).record;
+	{
+		std::lock_guard guard(rec.lock);
+		assert_int_equal(rec.entries.size(), 3);
+		assert_int_equal(rec.entries.back().first, at(60, 2));
+	}
+	{
+		std::lock_guard guard(type->shared->lock);
+		type->shared->on_destroy = nullptr;
+	}
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -350,6 +503,7 @@ int main()
 		cmocka_unit_test(test_throwing_branch_completes_tick),
 		cmocka_unit_test(test_tick_after_stop_runs_serially),
 		cmocka_unit_test(test_worker_spawn_failure_throws),
+		cmocka_unit_test(test_stop_releases_queued_jobs_outside_locks),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
