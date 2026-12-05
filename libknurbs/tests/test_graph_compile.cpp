@@ -9,6 +9,7 @@
 #include "knurbs/graph/graph.hpp"
 
 #include "graph-fakes.hpp"
+#include "graph-repeat-helpers.hpp"
 #include "test.hpp"
 
 using knurbs::core;
@@ -109,6 +110,28 @@ static void test_cycle_rejected(void**)
 	assert_true(msg.find(a1.to_string()) != std::string::npos);
 	assert_true(msg.find(a2.to_string()) != std::string::npos);
 	assert_true(msg.find(a1.to_string()) < msg.find(a2.to_string()));
+}
+
+// A cycle of 100 000 nodes is found and named without recursing once per node (which would overflow the stack). The
+// chain is a repeat group's expansion: building it edit by edit would take long.
+static void test_long_cycle_rejected(void**)
+{
+	fixture f;
+	auto    add = repeat_helpers::pass_node(add_id);
+	auto    rep = f.node("com.xaymar.knurbs.graph.repeat", repeat_helpers::carried_chain(add, 100'000).settings());
+	f.g->connect({rep, "v"}, {rep, "v"});
+	compile_options o;
+	o.max_repeat_count = 100'000;
+	o.max_steps        = 100'000;
+	std::string msg;
+	try {
+		compile(*f.g->snapshot(), f.c->registry(), *f.store, o);
+		fail_msg("no throw");
+	} catch (const knurbs::error::invalid_argument& e) {
+		msg = e.what();
+	}
+	assert_true(msg.find(knurbs::uuid::derive(rep, "0/" + add.id.to_string()).to_string()) != std::string::npos);
+	assert_true(msg.find(knurbs::uuid::derive(rep, "99999/" + add.id.to_string()).to_string()) != std::string::npos);
 }
 
 static void test_self_loop_rejected(void**)
@@ -243,6 +266,7 @@ int main()
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_compile_linear_order),
 		cmocka_unit_test(test_cycle_rejected),
+		cmocka_unit_test(test_long_cycle_rejected),
 		cmocka_unit_test(test_self_loop_rejected),
 		cmocka_unit_test(test_cycle_through_previous_frame_ok),
 		cmocka_unit_test(test_missing_type_disables_downstream),

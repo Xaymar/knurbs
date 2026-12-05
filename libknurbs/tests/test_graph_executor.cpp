@@ -841,6 +841,29 @@ static void test_collect_uses_its_slots(void**)
 	assert_int_equal(payload(items->at(1)), 2);
 }
 
+// A chain of 100 000 nodes is prepared and run without recursing once per node. The chain is a repeat group's
+// expansion: building it edit by edit would take long.
+static void test_long_chain_runs(void**)
+{
+	fixture f;
+	auto    add_settings = data::create();
+	add_settings->set_int("add", 1);
+	auto add = pass_node(add_id, add_settings);
+	auto src = f.with_int(value_id, "value", 0);
+	auto rep = f.node(repeat_id, carried_chain(add, 100'000).settings());
+	auto snk = f.sink();
+	f.g->connect({src, "out"}, {rep, "v"});
+	f.g->connect({rep, "v"}, {snk, "in"});
+	compile_options o;
+	o.max_repeat_count = 100'000;
+	o.max_steps        = 100'003;
+	auto p             = compile(*f.g->snapshot(), f.c->registry(), *f.store, o);
+	assert_true(p->disabled().empty());
+	f.exec->set_plan(p);
+	f.exec->tick(snk, 0);
+	assert_int_equal(f.recorded().at(0).second, 100'000);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -862,6 +885,7 @@ int main()
 		cmocka_unit_test(test_repeat_carried_chain_value),
 		cmocka_unit_test(test_repeat_collect_and_index_values),
 		cmocka_unit_test(test_collect_uses_its_slots),
+		cmocka_unit_test(test_long_chain_runs),
 		cmocka_unit_test(test_repeat_reverse_iteration_values),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);

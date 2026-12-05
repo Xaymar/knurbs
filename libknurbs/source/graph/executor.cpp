@@ -241,29 +241,44 @@ namespace knurbs::graph {
 			// producers with their generations. A node that breaks cycles takes captured values, not this tick's, so its
 			// own key ends the walk (and so every cycle).
 			{
+				// A depth-first walk with its own stack (a chain may be as long as the graph), producers before consumers.
 				std::map<node_id, std::uint64_t> gens;
 				std::set<node_id>                visiting;
-				auto                             gen_of = [&](this auto& self, exec_node& n) -> std::uint64_t {
-					if (auto g = gens.find(n.id); g != gens.end()) {
-						return g->second;
-					}
-					if (!visiting.insert(n.id).second) {
-						return 0; // not reached: cycles pass through nodes that break them
-					}
-					std::string key = std::format("{}/{}", static_cast<const void*>(n.instance.get()), n.settings_gen);
-					if (!n.breaks_cycles) {
-						for (auto& in : n.inputs) {
-							auto producer = result->nodes.find(in.node);
-							auto g        = producer != result->nodes.end() ? self(*producer->second) : 0;
-							key += std::format("|{}={}.{}@{}", in.key, in.node.to_string(), in.port, g);
-						}
-					}
-					auto g = n.state->result_generation(std::move(key));
-					gens.emplace(n.id, g);
-					return g;
+				struct frame {
+					exec_node*  node;
+					std::size_t next;
 				};
-				for (auto& [id, n] : result->nodes) {
-					n->result_gen = gen_of(*n);
+				std::vector<frame> work;
+				for (auto& [id, start] : result->nodes) {
+					if (gens.contains(id)) {
+						continue;
+					}
+					work.push_back({start.get(), 0});
+					visiting.insert(id);
+					while (!work.empty()) {
+						exec_node& n = *work.back().node;
+						if (!n.breaks_cycles && work.back().next < n.inputs.size()) {
+							auto& in       = n.inputs[work.back().next++];
+							auto  producer = result->nodes.find(in.node);
+							// A producer being visited is not reached: cycles pass through nodes that break them.
+							if (producer != result->nodes.end() && !gens.contains(in.node) && visiting.insert(in.node).second) {
+								work.push_back({producer->second.get(), 0});
+							}
+							continue;
+						}
+						std::string key = std::format("{}/{}", static_cast<const void*>(n.instance.get()), n.settings_gen);
+						if (!n.breaks_cycles) {
+							for (auto& in : n.inputs) {
+								auto g = gens.find(in.node);
+								key += std::format("|{}={}.{}@{}", in.key, in.node.to_string(), in.port, g != gens.end() ? g->second : 0);
+							}
+						}
+						auto g = n.state->result_generation(std::move(key));
+						gens.emplace(n.id, g);
+						n.result_gen = g;
+						visiting.erase(n.id);
+						work.pop_back();
+					}
 				}
 			}
 

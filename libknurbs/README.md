@@ -42,7 +42,6 @@ Library features newer than C++17, with their state in libc++ (macOS). The libc+
 | `std::ranges::find`, `find_if`, `any_of`, `all_of`, `count`, `lower_bound`, `sort` (C++20) | `<algorithm>` | `source/graph/` (`executor.cpp`, `compiler.cpp`, `graph.cpp`, `typing.cpp`) | Present. `std::ranges::contains` (C++23) is not used: libc++ has it from LLVM 19 only, so `find(...) != end()` stands in for it |
 | `std::jthread` in the graph executor | `<thread>` | `source/graph/executor-impl.hpp` (worker pool) | As for `std::jthread` above |
 | `std::format` in the graph runtime | `<format>` | `source/graph/executor.cpp`, `dispatch.hpp` (log messages, result keys) | As for `std::format` above |
-| Deducing `this` (C++23, a language feature) | - | `source/graph/executor.cpp` (a recursive lambda in `prepare`) | Needs a compiler with P0847 (GCC 14, MSVC 17.14; AppleClang: confirmed by the macOS build) |
 
 ## Graph runtime
 

@@ -145,28 +145,39 @@ namespace knurbs::graph {
 			for (auto c : comp) {
 				in_comp[c] = true;
 			}
-			const std::size_t        start = comp.front();
-			std::vector<bool>        seen(adj.size(), false);
-			std::vector<std::size_t> path;
-			std::function<bool(std::size_t)> walk = [&](std::size_t v) {
-				path.push_back(v);
-				seen[v] = true;
-				for (auto w : adj[v]) {
-					if (!in_comp[w]) {
-						continue;
-					}
-					if (w == start) {
-						return true;
-					}
-					if (!seen[w] && walk(w)) {
-						return true;
-					}
-				}
-				path.pop_back();
-				return false;
+			// A depth-first walk with its own stack (a cycle may be as long as the graph): the walk's path, when it gets
+			// back to the start, is the cycle.
+			const std::size_t start = comp.front();
+			struct frame {
+				std::size_t node;
+				std::size_t next;
 			};
-			walk(start);
-			return path;
+			std::vector<bool>  seen(adj.size(), false);
+			std::vector<frame> work{{start, 0}};
+			seen[start] = true;
+			while (!work.empty()) {
+				auto& f = work.back();
+				if (f.next == adj[f.node].size()) {
+					work.pop_back();
+					continue;
+				}
+				std::size_t w = adj[f.node][f.next++];
+				if (!in_comp[w]) {
+					continue;
+				}
+				if (w == start) {
+					std::vector<std::size_t> path;
+					for (auto& p : work) {
+						path.push_back(p.node);
+					}
+					return path;
+				}
+				if (!seen[w]) {
+					seen[w] = true;
+					work.push_back({w, 0});
+				}
+			}
+			return {start}; // not reached: a component with a cycle has one through every node of it
 		}
 
 	} // namespace
