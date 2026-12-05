@@ -58,6 +58,9 @@ target_sources(
     source/data-impl.hpp
     source/data.cpp
     source/error.cpp
+    source/graph/domain-impl.hpp
+    source/graph/domain.cpp
+    source/graph/types.cpp
     source/locale.cpp
     source/log.cpp
     source/module-loader.cpp

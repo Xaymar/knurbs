@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "knurbs/core.hpp"
+#include "graph/domain-impl.hpp"
 #include "module-loader.hpp"
 #include "registry-impl.hpp"
 
@@ -21,6 +22,7 @@ namespace knurbs::detail {
 		std::condition_variable     stopped_cv_;
 		state                       state_ = state::running;
 		mutable module_manager_impl modules_{*this};
+		mutable graph::detail::domain_registry_impl domains_{*this};
 		mutable registry_impl       registry_{*this}; // last: destroyed first
 
 		public:
@@ -39,6 +41,10 @@ namespace knurbs::detail {
 		registry_impl& registry() const noexcept
 		{
 			return registry_;
+		}
+		graph::detail::domain_registry_impl& graph_domains() const noexcept
+		{
+			return domains_;
 		}
 		module_manager_impl& modules() const noexcept
 		{

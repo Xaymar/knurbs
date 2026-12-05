@@ -33,7 +33,7 @@ namespace {
 		std::atomic<int>* destroyed_after_shutdown_;
 
 		public:
-		explicit fake_type(std::string id, type_kind kind = type_kind::source, std::atomic<int>* destroyed = nullptr, const core* c = nullptr, std::atomic<int>* after_shutdown = nullptr) : id_(std::move(id)), kind_(kind), destroyed_(destroyed), core_(c), destroyed_after_shutdown_(after_shutdown) {}
+		explicit fake_type(std::string id, type_kind kind = type_kind::node, std::atomic<int>* destroyed = nullptr, const core* c = nullptr, std::atomic<int>* after_shutdown = nullptr) : id_(std::move(id)), kind_(kind), destroyed_(destroyed), core_(c), destroyed_after_shutdown_(after_shutdown) {}
 
 		std::string_view id() const noexcept override
 		{
@@ -56,7 +56,7 @@ namespace {
 		}
 	};
 
-	ref<type> make_type(std::string id, type_kind kind = type_kind::source)
+	ref<type> make_type(std::string id, type_kind kind = type_kind::node)
 	{
 		return knurbs::make<fake_type>(std::move(id), kind);
 	}
@@ -67,14 +67,13 @@ namespace {
 		auto& r = c->registry();
 		r.add(make_type("com.example.b"));
 		r.add(make_type("com.example.a"));
-		r.add(make_type("com.example.f", type_kind::filter));
+		r.add(make_type("com.example.f", type_kind::service));
 
-		auto sources = r.list(type_kind::source);
+		auto sources = r.list(type_kind::node);
 		assert_int_equal(sources.size(), 2);
 		assert_true(sources[0]->id() == "com.example.a");
 		assert_true(sources[1]->id() == "com.example.b");
-		assert_int_equal(r.list(type_kind::filter).size(), 1);
-		assert_int_equal(r.list(type_kind::output).size(), 0);
+		assert_int_equal(r.list(type_kind::service).size(), 1);
 
 		auto found = r.find("com.example.a");
 		assert_true(static_cast<bool>(found));
@@ -105,8 +104,8 @@ namespace {
 		auto  c = core::create(test_options());
 		auto& r = c->registry();
 		r.add(make_type("com.example.a"));
-		KNURBS_ASSERT_THROWS(r.add(make_type("com.example.a", type_kind::filter)), knurbs::error::already_exists);
-		assert_int_equal(r.list(type_kind::source).size(), 1);
+		KNURBS_ASSERT_THROWS(r.add(make_type("com.example.a", type_kind::service)), knurbs::error::already_exists);
+		assert_int_equal(r.list(type_kind::node).size(), 1);
 	}
 
 	void test_alias_resolves(void**)
@@ -204,7 +203,7 @@ namespace {
 			}
 			type_kind kind() const noexcept override
 			{
-				return type_kind::source;
+				return type_kind::node;
 			}
 			~reentrant() override
 			{
@@ -240,15 +239,15 @@ namespace {
 			type_kind kind() const noexcept override
 			{
 				(void)c->registry().find("com.example.x");
-				(void)c->registry().list(type_kind::filter);
-				return type_kind::filter;
+				(void)c->registry().list(type_kind::service);
+				return type_kind::service;
 			}
 		};
 		auto  c = core::create(test_options());
 		auto& r = c->registry();
 		r.add(knurbs::make<calling_back>(c.get()), "m");
-		assert_int_equal(r.list(type_kind::filter).size(), 1);
-		assert_int_equal(r.list(type_kind::source).size(), 0);
+		assert_int_equal(r.list(type_kind::service).size(), 1);
+		assert_int_equal(r.list(type_kind::node).size(), 0);
 		assert_true(static_cast<bool>(r.find("com.example.cb")));
 		r.remove_module("m");
 	}
@@ -258,7 +257,7 @@ namespace {
 		auto c = core::create(test_options());
 		c->shutdown();
 		KNURBS_ASSERT_THROWS(c->registry().find("x"), knurbs::error::core_gone);
-		KNURBS_ASSERT_THROWS(c->registry().list(type_kind::source), knurbs::error::core_gone);
+		KNURBS_ASSERT_THROWS(c->registry().list(type_kind::node), knurbs::error::core_gone);
 		KNURBS_ASSERT_THROWS(c->registry().add(make_type("com.example.a")), knurbs::error::core_gone);
 		KNURBS_ASSERT_THROWS(c->registry().add_alias("old", "com.example.a"), knurbs::error::core_gone);
 		KNURBS_ASSERT_THROWS(c->registry().remove_module("m"), knurbs::error::core_gone);
@@ -269,7 +268,7 @@ namespace {
 		std::atomic<int> destroyed{0};
 		std::atomic<int> after_shutdown{0};
 		auto             c = core::create(test_options());
-		c->registry().add(knurbs::make<fake_type>("com.example.a", type_kind::source, &destroyed, c.get(), &after_shutdown));
+		c->registry().add(knurbs::make<fake_type>("com.example.a", type_kind::node, &destroyed, c.get(), &after_shutdown));
 		assert_int_equal(destroyed.load(), 0);
 		c->shutdown();
 		// The registry held the only reference, so shutdown released the type; core is still alive, shut down.
@@ -282,7 +281,7 @@ namespace {
 		std::atomic<int> destroyed{0};
 		{
 			auto c = core::create(test_options());
-			c->registry().add(knurbs::make<fake_type>("com.example.a", type_kind::source, &destroyed));
+			c->registry().add(knurbs::make<fake_type>("com.example.a", type_kind::node, &destroyed));
 		}
 		assert_int_equal(destroyed.load(), 1);
 	}
@@ -303,7 +302,7 @@ namespace {
 		for (int i = 0; i < readers; ++i) {
 			reader_threads.emplace_back([&] {
 				while (!done.load()) {
-					auto list = r.list(type_kind::source);
+					auto list = r.list(type_kind::node);
 					for (std::size_t k = 1; k < list.size(); ++k) {
 						if (!(list[k - 1]->id() < list[k]->id())) {
 							bad.fetch_add(1);
@@ -340,7 +339,7 @@ namespace {
 			t.join();
 		}
 		assert_int_equal(bad.load(), 0);
-		assert_int_equal(r.list(type_kind::source).size(), 1);
+		assert_int_equal(r.list(type_kind::node).size(), 1);
 	}
 
 } // namespace

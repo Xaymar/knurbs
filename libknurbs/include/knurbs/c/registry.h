@@ -20,7 +20,7 @@ extern "C" {
 typedef struct knurbs_type knurbs_type_t;
 
 /* Values of knurbs::type_kind, for knurbs_type_info.kind; only ever appended. */
-typedef enum knurbs_type_kind { KNURBS_TYPE_SOURCE = 0, KNURBS_TYPE_FILTER = 1, KNURBS_TYPE_TRANSITION = 2, KNURBS_TYPE_ENCODER = 3, KNURBS_TYPE_OUTPUT = 4, KNURBS_TYPE_SERVICE = 5 } knurbs_type_kind;
+typedef enum knurbs_type_kind { KNURBS_TYPE_NODE = 0, KNURBS_TYPE_SERVICE = 1 } knurbs_type_kind;
 
 /* A type implemented in C. Fields are only ever appended; the library reads only the first `size` bytes, and
  * needs at least every field up to and including `free_param`.

@@ -18,7 +18,7 @@ namespace {
 		}
 		knurbs::type_kind kind() const noexcept override
 		{
-			return knurbs::type_kind::filter;
+			return knurbs::type_kind::service;
 		}
 	};
 
