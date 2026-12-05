@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,28 @@ namespace knurbs::graph::detail {
 
 	// The ports of a repeat node's settings; the arrays may be missing. Throws error::invalid_argument.
 	repeat_spec parse_repeat_ports(const data& settings);
+
+	// Everything that expanding one node (a repeat group, a template) into other nodes changes.
+	struct expansion {
+		std::vector<node_record>              nodes;
+		std::vector<wire_record>              wires;
+		std::map<pin_id, pin_id>              outputs; // an output pin of the expanded node -> the pin that replaces it
+		std::map<pin_id, std::vector<pin_id>> inputs;  // an input pin of the expanded node -> the pins that replace it
+	};
+
+	// The nodes, wires and publications of a graph, as the expansion edits them.
+	struct graph_parts {
+		std::vector<node_record>      nodes;
+		std::vector<wire_record>      wires;
+		std::vector<published_record> published;
+	};
+
+	// Replaces the node `g.nodes[index]` with `e.nodes`, in its place. Its wires and publications move onto the pins
+	// that `e` maps its pins to; those of its pins that `e` does not map lose theirs.
+	void inline_expansion(graph_parts& g, std::size_t index, expansion e);
+
+	// The snapshot of `parts`, with the domain and revision of `like`.
+	ref<snapshot> make_snapshot(const snapshot& like, graph_parts parts);
 
 	// Unrolls every repeat node of `snap` (see the node type `com.xaymar.knurbs.graph.repeat`) into copies of its
 	// subgraph, and returns the snapshot of the result; empty when `snap` has no repeat node. Throws

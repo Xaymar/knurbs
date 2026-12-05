@@ -32,14 +32,6 @@ namespace knurbs::graph::detail {
 			return it != pins.end() && it->second == output;
 		}
 
-		// Everything that expanding one repeat node changes.
-		struct expansion {
-			std::vector<node_record>             nodes;
-			std::vector<wire_record>             wires;
-			std::map<pin_id, pin_id>             outputs; // an output pin of the repeat node -> the pin that replaces it
-			std::map<pin_id, std::vector<pin_id>> inputs; // an input pin of the repeat node -> the pins that replace it
-		};
-
 		class expander {
 			const registry&        types_;
 			const compile_options& options_;
@@ -261,6 +253,69 @@ namespace knurbs::graph::detail {
 		return spec;
 	}
 
+	void inline_expansion(graph_parts& g, std::size_t index, expansion e)
+	{
+		const node_record& replaced = g.nodes[index];
+
+		std::set<pin_id> own;
+		for (auto& p : replaced.pins) {
+			own.insert(p.id);
+		}
+		// Wires and publications of the replaced node's pins move to the pins that replace them.
+		auto source = [&](pin_id pin) -> std::optional<pin_id> {
+			if (auto r = e.outputs.find(pin); r != e.outputs.end()) {
+				return r->second;
+			}
+			if (own.contains(pin)) {
+				return std::nullopt;
+			}
+			return pin;
+		};
+		std::vector<wire_record> rewired = std::move(e.wires);
+		for (auto& w : g.wires) {
+			auto from = source(w.from);
+			if (!from) {
+				continue;
+			}
+			if (auto r = e.inputs.find(w.to); r != e.inputs.end()) {
+				for (pin_id to : r->second) {
+					rewired.push_back({*from, to});
+				}
+			} else if (!own.contains(w.to)) {
+				rewired.push_back({*from, w.to});
+			}
+		}
+		g.wires = std::move(rewired);
+
+		std::vector<published_record> kept;
+		for (auto& p : g.published) {
+			if (auto from = source(p.output)) {
+				kept.push_back({p.name, *from});
+			}
+		}
+		g.published = std::move(kept);
+
+		auto at = g.nodes.erase(g.nodes.begin() + static_cast<std::ptrdiff_t>(index));
+		g.nodes.insert(at, std::make_move_iterator(e.nodes.begin()), std::make_move_iterator(e.nodes.end()));
+	}
+
+	ref<snapshot> make_snapshot(const snapshot& like, graph_parts parts)
+	{
+		auto result        = make<snapshot_impl>();
+		result->domain_    = std::string(like.domain());
+		result->revision_  = like.revision();
+		result->wires_     = std::move(parts.wires);
+		result->published_ = std::move(parts.published);
+		for (auto& n : parts.nodes) {
+			for (auto& p : n.pins) {
+				result->endpoints_.emplace(p.id, endpoint{n.id, p.key});
+				result->pins_.emplace(std::pair{n.id, p.key}, p.id);
+			}
+		}
+		result->nodes_ = std::move(parts.nodes);
+		return result;
+	}
+
 	ref<snapshot> expand_subgraphs(const snapshot& snap, const registry& types, const compile_options& options)
 	{
 		auto is_repeat = [](const node_record& n) { return !n.missing && n.type_id == repeat_type_id; };
@@ -268,73 +323,16 @@ namespace knurbs::graph::detail {
 			return {};
 		}
 
-		std::vector<node_record>      nodes     = snap.nodes();
-		std::vector<wire_record>      wires     = snap.wires();
-		std::vector<published_record> published = snap.published();
-
+		graph_parts g{snap.nodes(), snap.wires(), snap.published()};
 		for (;;) {
-			auto it = std::ranges::find_if(nodes, is_repeat);
-			if (it == nodes.end()) {
+			auto it = std::ranges::find_if(g.nodes, is_repeat);
+			if (it == g.nodes.end()) {
 				break;
 			}
-			node_record repeat = *it;
-			expansion   e      = expander(types, options, repeat).expand(nodes.size());
-
-			std::set<pin_id> own;
-			for (auto& p : repeat.pins) {
-				own.insert(p.id);
-			}
-			// Wires and publications of the repeat node's pins move to the pins that replace them.
-			auto source = [&](pin_id pin) -> std::optional<pin_id> {
-				if (auto r = e.outputs.find(pin); r != e.outputs.end()) {
-					return r->second;
-				}
-				if (own.contains(pin)) {
-					return std::nullopt;
-				}
-				return pin;
-			};
-			std::vector<wire_record> rewired = std::move(e.wires);
-			for (auto& w : wires) {
-				auto from = source(w.from);
-				if (!from) {
-					continue;
-				}
-				if (auto r = e.inputs.find(w.to); r != e.inputs.end()) {
-					for (pin_id to : r->second) {
-						rewired.push_back({*from, to});
-					}
-				} else if (!own.contains(w.to)) {
-					rewired.push_back({*from, w.to});
-				}
-			}
-			wires = std::move(rewired);
-
-			std::vector<published_record> kept;
-			for (auto& p : published) {
-				if (auto from = source(p.output)) {
-					kept.push_back({p.name, *from});
-				}
-			}
-			published = std::move(kept);
-
-			auto at = nodes.erase(nodes.begin() + (it - nodes.begin()));
-			nodes.insert(at, std::make_move_iterator(e.nodes.begin()), std::make_move_iterator(e.nodes.end()));
+			auto index = static_cast<std::size_t>(it - g.nodes.begin());
+			inline_expansion(g, index, expander(types, options, *it).expand(g.nodes.size()));
 		}
-
-		auto result       = make<snapshot_impl>();
-		result->domain_   = std::string(snap.domain());
-		result->revision_ = snap.revision();
-		result->wires_    = std::move(wires);
-		result->published_ = std::move(published);
-		for (auto& n : nodes) {
-			for (auto& p : n.pins) {
-				result->endpoints_.emplace(p.id, endpoint{n.id, p.key});
-				result->pins_.emplace(std::pair{n.id, p.key}, p.id);
-			}
-		}
-		result->nodes_ = std::move(nodes);
-		return result;
+		return make_snapshot(snap, std::move(g));
 	}
 
 } // namespace knurbs::graph::detail
