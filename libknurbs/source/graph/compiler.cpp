@@ -453,6 +453,9 @@ namespace knurbs::graph {
 				result->disabled.push_back({nodes[i].id, info[i].reason});
 				continue;
 			}
+			if (breaks(i)) {
+				result->breakers.insert(nodes[i].id);
+			}
 			for (auto& o : info[i].outputs) {
 				if (auto f = output_fmt.find(o.pin); f != output_fmt.end()) {
 					result->formats[{nodes[i].id, o.key}] = f->second;

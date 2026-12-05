@@ -26,9 +26,15 @@ namespace knurbs::graph::detail {
 					}
 					return {{"out", it->second}};
 				}
-				value_map process(process_context&) override
+				// The executor gives a node that breaks cycles its inputs as they were at their latest evaluation before
+				// this tick (none on the first tick), so passing `in` on outputs the previous frame.
+				value_map process(process_context& ctx) override
 				{
-					return {};
+					auto it = ctx.inputs().find("in");
+					if (it == ctx.inputs().end()) {
+						return {};
+					}
+					return {{"out", it->second}};
 				}
 			};
 

@@ -61,8 +61,11 @@ target_sources(
     source/graph/compiler.cpp
     source/graph/core-nodes.cpp
     source/graph/core-nodes.hpp
+    source/graph/dispatch.hpp
     source/graph/domain-impl.hpp
     source/graph/domain.cpp
+    source/graph/executor-impl.hpp
+    source/graph/executor.cpp
     source/graph/graph-impl.hpp
     source/graph/graph.cpp
     source/graph/instance-store.cpp

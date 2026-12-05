@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,7 @@ namespace knurbs::graph::detail {
 		std::vector<format_mismatch> mismatch_list;
 		std::vector<root_info>       root_list;
 		std::map<node_id, root_schedule> schedules;
+		std::set<node_id>                breakers; // the enabled nodes with the breaks_cycles flag
 	};
 
 } // namespace knurbs::graph::detail
