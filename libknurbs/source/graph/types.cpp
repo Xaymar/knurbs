@@ -176,6 +176,46 @@ namespace knurbs::graph {
 
 	namespace detail {
 
+		class list_format_impl final : public list_format {
+			const std::string              type_;
+			const std::vector<ref<format>> items_;
+
+			public:
+			list_format_impl(std::string type, std::vector<ref<format>> items) : type_(std::move(type)), items_(std::move(items)) {}
+
+			std::string_view type() const noexcept override
+			{
+				return type_;
+			}
+			bool equals(const format& other) const noexcept override
+			{
+				auto* o = dynamic_cast<const list_format_impl*>(&other);
+				if (!o || o->type_ != type_ || o->items_.size() != items_.size()) {
+					return false;
+				}
+				for (std::size_t i = 0; i < items_.size(); ++i) {
+					const auto& a = items_[i];
+					const auto& b = o->items_[i];
+					if (static_cast<bool>(a) != static_cast<bool>(b) || (a && !a->equals(*b))) {
+						return false;
+					}
+				}
+				return true;
+			}
+			std::string describe() const override
+			{
+				std::string result = type_ + "[";
+				for (std::size_t i = 0; i < items_.size(); ++i) {
+					result += (i ? ", " : "") + (items_[i] ? items_[i]->describe() : std::string("none"));
+				}
+				return result + "]";
+			}
+			const std::vector<ref<format>>& items() const noexcept
+			{
+				return items_;
+			}
+		};
+
 		class value_list_impl final : public value_list {
 			const std::vector<value> values_;
 
@@ -196,6 +236,16 @@ namespace knurbs::graph {
 		};
 
 	} // namespace detail
+
+	ref<list_format> list_format::create(std::string type, std::vector<ref<format>> items)
+	{
+		return make<detail::list_format_impl>(std::move(type), std::move(items));
+	}
+
+	const std::vector<ref<format>>& list_format::items() const noexcept
+	{
+		return static_cast<const detail::list_format_impl*>(this)->items();
+	}
 
 	ref<value_list> value_list::create(std::vector<value> values)
 	{

@@ -512,6 +512,47 @@ static void test_breaker_consumer_waits_for_breaker_format(void**)
 	assert_true(p->output_format({want, "out"})->describe() == "video-cpu:hdr");
 }
 
+// A collect node reports the formats of its items as a list format, and an index node the format of the item it
+// picks, so a consumer of the picked item is checked like any other: here it wants hdr and gets rgba.
+static void test_formats_through_collect_and_index(void**)
+{
+	fixture f;
+	auto    a  = f.node(source_id, "format", "rgba");
+	auto    b  = f.node(source_id, "format", "hdr");
+	auto    cs = knurbs::data::create();
+	cs->set_string("type", "video-cpu");
+	auto col = f.g->add_node("com.xaymar.knurbs.graph.collect", cs);
+	auto is  = knurbs::data::create();
+	is->set_int("index", 1);
+	auto first = f.g->add_node("com.xaymar.knurbs.graph.index", knurbs::data::create());
+	auto second = f.g->add_node("com.xaymar.knurbs.graph.index", is);
+	auto ok     = f.node(sink_id, "wants", "hdr");
+	auto bad    = f.node(sink_id, "wants", "hdr");
+	f.g->connect({a, "out"}, {col, "items.0"});
+	f.g->connect({b, "out"}, {col, "items.1"});
+	f.g->connect({col, "out"}, {first, "list"});
+	f.g->connect({col, "out"}, {second, "list"});
+	f.g->connect({second, "out"}, {ok, "in"});
+	f.g->connect({first, "out"}, {bad, "in"});
+	// Picking a video-cpu item into a video-gpu input is caught too.
+	auto third = f.g->add_node("com.xaymar.knurbs.graph.index", knurbs::data::create());
+	auto gpu   = f.node(gpu_sink);
+	f.g->connect({col, "out"}, {third, "list"});
+	f.g->connect({third, "out"}, {gpu, "in"});
+	auto p = f.compile_now();
+	assert_string_equal(diag_of(*p, third)->message.c_str(), "reported format of type video-cpu on a video-gpu port");
+
+	assert_non_null(p->output_format({col, "out"}).get());
+	assert_string_equal(p->output_format({col, "out"})->describe().c_str(), "video-list[video-cpu:rgba, video-cpu:hdr]");
+	assert_string_equal(p->output_format({second, "out"})->describe().c_str(), "video-cpu:hdr");
+	assert_string_equal(p->output_format({first, "out"})->describe().c_str(), "video-cpu:rgba");
+	assert_null(diag_of(*p, ok));
+	auto* d = diag_of(*p, bad);
+	assert_non_null(d);
+	assert_string_equal(d->message.c_str(), "format mismatch on in: video-cpu:rgba vs video-cpu:hdr");
+	assert_int_equal(p->mismatches().size(), 1);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -531,6 +572,7 @@ int main()
 		cmocka_unit_test(test_mismatch_through_previous_frame),
 		cmocka_unit_test(test_formats_through_previous_frame),
 		cmocka_unit_test(test_breaker_consumer_waits_for_breaker_format),
+		cmocka_unit_test(test_formats_through_collect_and_index),
 		cmocka_unit_test(test_formats_follow_compiled_settings),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);

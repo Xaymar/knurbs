@@ -14,8 +14,9 @@
 namespace knurbs::graph {
 
 	namespace detail {
+		class list_format_impl;
 		class value_list_impl;
-	}
+	} // namespace detail
 
 	// The type of a port: exactly one of `type` (a fixed port type ID) or `variable` (a type variable name local to
 	// the node, such as "t") is set. `constraint` is the class name the variable must stay within; empty means "any".
@@ -76,6 +77,20 @@ namespace knurbs::graph {
 		virtual std::string_view type() const noexcept = 0;
 		virtual bool             equals(const format& other) const noexcept = 0;
 		virtual std::string      describe() const = 0;
+	};
+
+	// The format of a list (a video-list port): the formats of its items, in order. An item may have none (an empty
+	// ref). Two list formats are equal when their types are and their items are, one by one. Immutable.
+	class KNURBS_API list_format : public format {
+		// Only created by create().
+		list_format() noexcept = default;
+		friend class detail::list_format_impl;
+
+		public:
+		// `type` is the port type of the list (such as video-list).
+		static ref<list_format> create(std::string type, std::vector<ref<format>> items);
+
+		const std::vector<ref<format>>& items() const noexcept;
 	};
 
 	// Nanoseconds on the core clock.

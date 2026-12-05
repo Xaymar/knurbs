@@ -156,10 +156,11 @@ static void test_repeat_collect_and_index(void**)
 	auto    def = carried_chain(add, 4);
 	def.collect = {{"levels", add.out().id, "video-cpu"}};
 
+	// The items are video-cpu frames, so the index node's output is too (its type variable is bound by the sink).
 	auto src  = f.node(source_id);
 	auto rep  = f.node(repeat_id, def.settings());
 	auto idx  = f.node(index_id);
-	auto sink = f.node(gpu_sink_id);
+	auto sink = f.node(sink_id);
 	f.g->connect({src, "out"}, {rep, "v"});
 	f.g->connect({rep, "levels"}, {idx, "list"});
 	f.g->connect({idx, "out"}, {sink, "in"});

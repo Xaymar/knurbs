@@ -673,10 +673,11 @@ static void test_repeat_collect_and_index_values(void**)
 	auto idx_settings = data::create();
 	idx_settings->set_string("mode", "absolute");
 	idx_settings->set_int("index", 0);
+	// The items are video-cpu frames: so is the index node's output, into a video-cpu sink.
 	auto src = f.with_int(value_id, "value", 10);
 	auto rep = f.node(repeat_id, def.settings());
 	auto idx = f.node(index_id, idx_settings);
-	auto rec = f.node(gpu_record_id);
+	auto rec = f.sink();
 	f.g->connect({src, "out"}, {rep, "v"});
 	f.g->connect({rep, "levels"}, {idx, "list"});
 	f.g->connect({idx, "out"}, {rec, "in"});
@@ -692,9 +693,9 @@ static void test_repeat_collect_and_index_values(void**)
 	for (std::size_t i = 0; i < 4; ++i) {
 		assert_int_equal(payload(items->at(i)), 11 + static_cast<int>(i));
 	}
-	auto& r = *f.type<gpu_record>(gpu_record_id).record;
-	assert_int_equal(r.entries.size(), 1);
-	assert_int_equal(r.entries[0].second, 11);
+	auto r = f.recorded();
+	assert_int_equal(r.size(), 1);
+	assert_int_equal(r[0].second, 11);
 }
 
 // The bloom pattern: the second repeat group picks the collected levels back in reverse.
@@ -825,7 +826,7 @@ static void test_collect_uses_its_slots(void**)
 	auto b   = f.with_int(value_id, "value", 2);
 	auto col = f.node("com.xaymar.knurbs.graph.collect", cs);
 	auto idx = f.node(index_id);
-	auto rec = f.node(gpu_record_id);
+	auto rec = f.sink();
 	f.g->connect({a, "out"}, {col, "items.0"});
 	f.g->connect({b, "out"}, {col, "items.1"});
 	f.g->connect({col, "out"}, {idx, "list"});
