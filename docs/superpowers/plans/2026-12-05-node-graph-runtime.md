@@ -119,7 +119,7 @@ else (model, type checking, cycles, file format) is shared.
   - `test_domain_duplicate_id`: adding a second domain with the same ID throws `error::already_exists`.
   - `test_port_keys`: `port_key("in", {}, "in") == "in"`, `port_key("layer", 3, "video") == "layer.3.video"`, `port_key("operands", 2, "operands") == "operands.2"`; `parse_port_key` reverses each for a matching `port_set` and returns `nullopt` for `layer.x.video` and `layer.3.nope`.
   - `test_tick_time_aligned_rates`: for `k` in `0..600`, `tick_time({30,1}, k) == tick_time({60,1}, 2*k)`; `tick_time({60000,1001}, 1) == 16683333`.
-  - `test_tick_time_large_k`: `tick_time({60,1}, 1LL<<40)` equals `18325193796266666` (no overflow).
+  - `test_tick_time_large_k`: `tick_time({60,1}, 1LL<<34)` equals `286331153066666666` (needs the 128-bit intermediate), and `tick_time({60,1}, 1LL<<40)`, whose result exceeds `INT64_MAX`, throws `error::out_of_range`.
   - `test_tick_index_round_trip`: `tick_index_at_or_before(r, tick_time(r, k)) == k` and `tick_index_at_or_before(r, tick_time(r, k) + 1) == k` for 60, 50 and 60000/1001.
   - `test_value_list_bounds`: `at(size())` throws `error::out_of_range`.
   - `test_rate_invalid`: `tick_time({0,1}, 1)` and `tick_time({60,0}, 1)` throw `error::invalid_argument`.
