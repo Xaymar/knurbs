@@ -177,7 +177,7 @@ namespace knurbs::graph {
 			}
 
 			// Deleted on the destruction queue (inline once the core has shut down and the queue is stopped).
-			auto result    = make<prepared_plan>(destruction_);
+			auto result    = make<prepared_plan>(destruction_, weak<executor>(ref<executor>::retain(this)));
 			result->source = p;
 			result->seq    = ++plan_seq_; // under plan_lock_
 			for (auto& rec : snap.nodes()) {
@@ -317,7 +317,6 @@ namespace knurbs::graph {
 			ref<prepared_plan>                fresh;
 			ref<prepared_plan>                old;
 			std::vector<ref<instance_holder>> retired; // activated and idle: deactivated on the destruction queue
-			bool                              any_retired = false;
 			{
 				std::lock_guard serial(plan_lock_);
 				fresh = prepare(p);
@@ -339,7 +338,6 @@ namespace knurbs::graph {
 						}
 						// The node left the plan or got a new instance: a call of a tick that still runs `old` deactivates
 						// it when it ends, if that is not done here.
-						any_retired = true;
 						if (n->holder->set_current(false)) {
 							retired.push_back(n->holder);
 						}
@@ -349,30 +347,18 @@ namespace knurbs::graph {
 			for (auto& h : retired) {
 				h->retire();
 			}
-			if (!any_retired) {
-				return; // `old` is deleted on the destruction queue once its last tick lets go of it
-			}
-			// The states of nodes that left are forgotten after the old plan's delete (queued when the task below drops
-			// the last reference to it), once nothing holds them.
-			auto release = [old = std::move(old), queue = destruction_, owner = weak<executor>(ref<executor>::retain(this))]() mutable {
-				old = {};
-				auto prune = [owner = std::move(owner)] {
-					if (auto e = owner.lock()) {
-						static_cast<executor_impl&>(*e).prune_states();
-					}
-				};
-				try {
-					queue->post(prune);
-				} catch (...) {
-					prune();
-				}
-			};
-			auto task = std::make_shared<decltype(release)>(std::move(release));
-			try {
-				destruction_->post([task] { (*task)(); });
-			} catch (...) {
-				// The queue is stopped (the core has shut down).
-				(*task)();
+			// `old` is deleted on the destruction queue once the last tick that runs it lets go of it; the states of
+			// nodes that left are forgotten then.
+		}
+
+		prepared_plan::~prepared_plan()
+		{
+			// Here on the destruction queue (inline once it is stopped), with no executor lock held: release the nodes
+			// first, so that the states only this plan held can go.
+			roots.clear();
+			nodes.clear();
+			if (auto e = owner_.lock()) {
+				static_cast<executor_impl&>(*e).prune_states();
 			}
 		}
 
@@ -929,15 +915,10 @@ namespace knurbs::graph {
 
 		std::vector<executor::node_timing> executor_impl::timings() const
 		{
-			std::vector<ref<node_runtime>> states;
-			{
-				std::lock_guard lock(mutex_);
-				for (auto& [id, s] : states_) {
-					states.push_back(s);
-				}
-			}
+			// Read in place: holding references to the states would keep prune_states() from forgetting them.
 			std::vector<node_timing> result;
-			for (auto& s : states) {
+			std::lock_guard          lock(mutex_);
+			for (auto& [id, s] : states_) {
 				std::lock_guard guard(s->lock);
 				if (s->runs > 0) {
 					result.push_back({s->id, s->runs, s->last_ns, s->average_ns, s->max_ns});

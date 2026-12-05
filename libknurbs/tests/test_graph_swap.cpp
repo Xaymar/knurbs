@@ -972,6 +972,42 @@ static void test_active_instance_released_on_queue(void**)
 	assert_int_equal(life.deactivated_on_queue.load(), 1);
 }
 
+// A node's state is also forgotten when the last plan that ran it is released later than its swap (here by a tick that
+// was still running it).
+static void test_node_state_pruned_after_tick(void**)
+{
+	fixture f;
+	auto    src  = f.node(source_id);
+	auto    w    = f.node(wait_id);
+	auto    snk  = f.sink();
+	auto    gone = f.node(tracked_id);
+	auto    snk2 = f.sink();
+	f.g->connect({src, "out"}, {w, "in"});
+	f.g->connect({w, "out"}, {snk, "in"});
+	f.g->connect({gone, "out"}, {snk2, "in"});
+	f.compile_now();
+	f.exec->tick(snk2, at(0));
+	auto known = [&](node_id n) {
+		auto list = f.exec->timings();
+		return std::ranges::any_of(list, [&](const executor::node_timing& t) { return t.node == n; });
+	};
+	assert_true(known(gone));
+
+	auto&       wait_type = f.type<fake_wait>(wait_id);
+	std::thread blocked([&] { f.exec->tick(snk, at(0)); }); // holds the first plan
+	assert_true(wait_for([&] { return wait_type.stats->process.load() == 1; }));
+	f.g->remove_node(snk2);
+	f.g->remove_node(gone);
+	f.compile_now();
+	f.c->destruction_queue()->flush();
+	assert_true(known(gone)); // the running tick's plan still has it
+
+	wait_type.gate->count_down();
+	blocked.join();
+	assert_true(f.settle([&] { return !known(gone) && !known(snk2); }));
+	assert_true(known(src));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -983,6 +1019,7 @@ int main()
 		cmocka_unit_test(test_retire_does_not_wait_for_new_instance),
 		cmocka_unit_test(test_cached_result_follows_settings),
 		cmocka_unit_test(test_node_state_pruned),
+		cmocka_unit_test(test_node_state_pruned_after_tick),
 		cmocka_unit_test(test_swap_stress),
 		cmocka_unit_test(test_format_change_requests_recompile),
 		cmocka_unit_test(test_recompile_needed_throw_caught),

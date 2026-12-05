@@ -161,10 +161,12 @@ namespace knurbs::graph::detail {
 	using activity_map = std::map<node_id, node_activity>;
 
 	// A plan with everything a tick needs resolved up front. Deleted on the core's destruction queue, whichever thread
-	// releases it last: it holds the instances of the nodes it ran.
+	// releases it last (a tick, a worker, set_plan): it holds node states and instances. Once its nodes are released,
+	// the executor forgets the states that no plan uses any more.
 	class prepared_plan final : public thread::deferred_object {
 		public:
-		explicit prepared_plan(ref<thread::task_queue> queue) noexcept : deferred_object(std::move(queue)) {}
+		prepared_plan(ref<thread::task_queue> queue, weak<executor> owner) noexcept : deferred_object(std::move(queue)), owner_(std::move(owner)) {}
+		~prepared_plan() override;
 
 		ref<plan>                         source;
 		std::uint64_t                     seq = 0; // set_plan order: a higher one is a newer plan
@@ -175,6 +177,9 @@ namespace knurbs::graph::detail {
 		timestamp idle_limit = 1;
 		// Set by the first node that reports a format change while running this plan.
 		std::atomic<bool> stale{false};
+
+		private:
+		weak<executor> owner_;
 	};
 
 	class executor_impl;
@@ -255,8 +260,12 @@ namespace knurbs::graph::detail {
 		};
 
 		ref<prepared_plan> prepare(const ref<plan>& p);
-		// Under no lock: forgets the state of the nodes that are not in the current plan and that nothing else holds.
+		public:
+		// Under no executor lock: forgets the state of the nodes that are not in the current plan and that nothing else
+		// holds. Called when a prepared plan was released.
 		void prune_states();
+
+		private:
 		// A plan became stale: recompile_needed is called once for it on a worker, without executor locks.
 		void request_recompile();
 		// On a worker: calls recompile_needed for every stale plan reported so far.
