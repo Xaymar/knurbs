@@ -32,6 +32,13 @@ namespace knurbs::graph {
 	// latest evaluation before t; on its first tick, and on the first tick after its instance was recreated, it sees
 	// no inputs and gives the fallback value.
 	//
+	// Parallel branches: the nodes of one dependency level of the schedule (plan::independent_groups) run concurrently
+	// on the workers and on the thread that called tick(), which takes part instead of only waiting; the next level
+	// starts when the level before is done. Nodes that break cycles run first. Several threads may tick different
+	// roots at once; they share the workers, and a node another thread is already running is waited for, not run
+	// again. A node must not block on another node of the graph. After stop() a tick still works, on the calling
+	// thread alone (it does not throw and does not hang).
+	//
 	// Plugin code is never called with an executor lock held, and every call into a node is guarded: a node that
 	// throws is disabled, and its outputs give the fallback value.
 	class KNURBS_API executor : public object {
@@ -41,9 +48,12 @@ namespace knurbs::graph {
 
 		public:
 		struct options {
-			// Worker threads for parallel branches. Not used yet: a tick runs on the calling thread.
+			// Worker threads for parallel branches, named knurbs-graph-<n>. 0 means the number of hardware threads minus
+			// one, at least 1 (the ticking thread works too).
 			std::uint32_t workers = 0;
-			// The number of timestamps a node's results are kept for (at least 1).
+			// The number of timestamps a node's results are kept for (at least 1). The window is counted across all
+			// roots: a root that is more than `history` timestamps behind the others finds its nodes evicted and runs
+			// them again, so roots that share nodes must be ticked in step.
 			std::uint32_t history = 4;
 			// Called when a node reports a format change (not used yet).
 			knurbs::move_only_function<void()> recompile_needed;
@@ -62,7 +72,8 @@ namespace knurbs::graph {
 		// The value of `output` at time `t`: the cached result, or the fallback value when there is none.
 		value result(const endpoint& output, timestamp t) const;
 
-		// Joins the workers. Idempotent; also called by the last release.
+		// Joins the workers; ticks that are running finish on their calling threads. Idempotent; also called by the last
+		// release. Later ticks run on the calling thread alone.
 		void stop() noexcept;
 
 		struct node_timing {

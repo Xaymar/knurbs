@@ -1,11 +1,16 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "knurbs/core.hpp"
@@ -44,6 +49,9 @@ namespace knurbs::graph::detail {
 
 		// Guarded by the executor's mutex.
 		std::vector<cache_entry> cache; // at most `history` done entries, plus those running
+		// Notified (under the executor's mutex) when an entry of this node became done; only the threads waiting for
+		// this node wake up.
+		std::condition_variable done;
 		// Of a node that breaks cycles: the values its inputs were given, per input key, sorted by time, and the
 		// instance they were captured for (a recreated instance starts over).
 		std::map<std::string, std::vector<capture>, std::less<>> captures;
@@ -95,6 +103,10 @@ namespace knurbs::graph::detail {
 	struct root_run {
 		std::vector<ref<exec_node>> nodes; // the schedule
 		std::size_t                 deferred = 0;
+		// The nodes that break cycles: they need nothing of the tick, so they run first, all at once.
+		std::vector<ref<exec_node>> breakers;
+		// The rest of the schedule by dependency level (plan::independent_groups): a level's nodes run concurrently.
+		std::vector<std::vector<ref<exec_node>>> levels;
 	};
 
 	// A plan with everything a tick needs resolved up front.
@@ -105,16 +117,51 @@ namespace knurbs::graph::detail {
 		std::map<node_id, root_run>       roots;
 	};
 
+	class executor_impl;
+
+	// One group of nodes that run concurrently: the ticking thread and the workers claim nodes one by one.
+	struct level_job {
+		const std::vector<ref<exec_node>>* nodes; // in the prepared plan, which `keep` holds
+		ref<prepared_plan>                 keep;
+		executor_impl*                     owner;
+		timestamp                          t;
+		const std::map<node_id, value_map>* local; // only valid until the job is complete
+		std::vector<value_map>             results;
+
+		std::atomic<std::size_t> next{0};
+		std::mutex               lock;
+		std::condition_variable  finished;
+		std::size_t              remaining = 0; // guarded by lock
+		std::exception_ptr       error;         // guarded by lock
+
+		// Claims and runs nodes until none is left.
+		void work();
+	};
+
 	class executor_impl final : public executor {
+		friend struct level_job;
+
 		weak<core>          core_;
 		ref<instance_store> store_;
 		options             options_;
 		std::size_t         history_;
 
 		mutable std::mutex                   mutex_;
-		std::condition_variable              done_; // an entry became done
 		ref<prepared_plan>                   current_;
 		std::map<node_id, ref<node_runtime>> states_;
+
+		// The worker pool. pool_lock_ guards queue_ and stopping_ only.
+		std::mutex                           pool_lock_;
+		std::condition_variable              pool_wake_;
+		std::deque<std::shared_ptr<level_job>> queue_;
+		bool                                 stopping_ = false;
+		std::mutex                           stop_lock_; // serialises joining
+		std::uint32_t                        worker_count_ = 0;
+		std::vector<std::jthread>            workers_;
+
+		void worker_main(std::uint32_t index);
+		// Runs `nodes` (all of one level) on the workers and the calling thread, and returns their outputs.
+		std::vector<value_map> run_level(const ref<prepared_plan>& p, const std::vector<ref<exec_node>>& nodes, timestamp t, const std::map<node_id, value_map>& local);
 
 		// The values of this tick so far, by node.
 		using tick_values = std::map<node_id, value_map>;
@@ -128,7 +175,7 @@ namespace knurbs::graph::detail {
 		};
 
 		ref<prepared_plan> prepare(const ref<plan>& p);
-		void               evaluate(const ref<exec_node>& n, timestamp t, tick_values& local);
+		value_map          evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local);
 		// Under mutex_: forgets the captures of `state` when they were taken for another instance than `instance`.
 		static void reconcile(node_runtime& state, const ref<node_instance>& instance, garbage& trash);
 		// Under mutex_: the inputs of a node that breaks cycles, from what was captured before `t`.

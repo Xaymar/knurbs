@@ -1,0 +1,297 @@
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cstdint>
+#include <latch>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "knurbs/core.hpp"
+#include "knurbs/data.hpp"
+#include "knurbs/graph/compiler.hpp"
+#include "knurbs/graph/executor.hpp"
+#include "knurbs/graph/graph.hpp"
+
+#include "graph-fakes.hpp"
+#include "test.hpp"
+
+using knurbs::core;
+using knurbs::data;
+using knurbs::ref;
+using namespace knurbs::graph;
+
+namespace {
+
+	constexpr const char* source_id  = "com.example.fake.source";
+	constexpr const char* add_id     = "com.example.fake.add";
+	constexpr const char* mix_id     = "com.example.fake.mix";
+	constexpr const char* sink_id    = "com.example.fake.sink";
+	constexpr const char* throw_id   = "com.example.fake.throw";
+	constexpr const char* overlap_id = "com.example.overlap";
+
+	// What the overlap sources share: both count down, then wait for the other (up to 5 s).
+	struct overlap_state {
+		std::latch        gate{2};
+		std::atomic<int>  timed_out{0};
+		std::atomic<int>  ran{0};
+	};
+
+	// A source that only finishes in time when another instance of it runs at the same time.
+	class overlap final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<overlap_state> shared_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<overlap_state> o) : fake_instance(std::move(s)), shared_(std::move(o)) {}
+			format_map output_formats(const format_map&) override
+			{
+				return {{"out", fmt("video-cpu")}};
+			}
+			value_map process(process_context&) override
+			{
+				++stats_->process;
+				++shared_->ran;
+				shared_->gate.count_down();
+				auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (!shared_->gate.try_wait()) {
+					if (std::chrono::steady_clock::now() > limit) {
+						++shared_->timed_out;
+						break;
+					}
+					std::this_thread::yield();
+				}
+				return {{"out", make_value(1, "video-cpu")}};
+			}
+		};
+
+		public:
+		std::shared_ptr<overlap_state> shared = std::make_shared<overlap_state>();
+
+		overlap() : fake_type(overlap_id, fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, shared);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
+	struct fixture {
+		ref<core>           c = core::create(core::options{"config", "cache"});
+		ref<graph>          g;
+		ref<instance_store> store = instance_store::create();
+		ref<executor>       exec;
+
+		explicit fixture(std::uint32_t workers)
+		{
+			register_fakes(*c);
+			c->registry().add(knurbs::make<overlap>());
+			g = graph::create(c, fakes_detail::pipeline_id);
+			executor::options o;
+			o.workers = workers;
+			exec      = executor::create(c, store, std::move(o));
+		}
+
+		node_id node(const char* type, ref<data> settings = data::create())
+		{
+			return g->add_node(type, std::move(settings));
+		}
+
+		node_id with_int(const char* type, const char* key, std::int64_t v)
+		{
+			auto s = data::create();
+			s->set_int(key, v);
+			return node(type, s);
+		}
+
+		node_id sink(std::int64_t fps = 60)
+		{
+			return with_int(sink_id, "fps", fps);
+		}
+
+		void compile_now()
+		{
+			auto p = compile(*g->snapshot(), c->registry(), *store);
+			assert_true(p->disabled().empty());
+			exec->set_plan(p);
+		}
+
+		template<typename T>
+		T& type(const char* id)
+		{
+			return *dynamic_cast<T*>(c->registry().find(id).get());
+		}
+
+		int runs(const char* id)
+		{
+			return dynamic_cast<fakes_detail::fake_type&>(*c->registry().find(id)).stats->process.load();
+		}
+
+		std::vector<std::pair<timestamp, int>> recorded()
+		{
+			auto&           r = *type<fake_sink>(sink_id).record;
+			std::lock_guard guard(r.lock);
+			return r.entries;
+		}
+	};
+
+	timestamp at(std::int64_t fps, std::int64_t k)
+	{
+		return tick_time(rate{fps, 1}, k);
+	}
+
+} // namespace
+
+static void test_independent_branches_overlap(void**)
+{
+	fixture f(2);
+	auto    a   = f.node(overlap_id);
+	auto    b   = f.node(overlap_id);
+	auto    mix = f.node(mix_id);
+	auto    snk = f.sink();
+	f.g->connect({a, "out"}, {mix, "in.0"});
+	f.g->connect({b, "out"}, {mix, "in.1"});
+	f.g->connect({mix, "out"}, {snk, "in"});
+	f.compile_now();
+
+	f.exec->tick(snk, 0);
+	auto& shared = *f.type<overlap>(overlap_id).shared;
+	assert_int_equal(shared.ran.load(), 2);
+	assert_int_equal(shared.timed_out.load(), 0);
+	assert_int_equal(f.recorded().at(0).second, 2);
+}
+
+static void test_dependent_nodes_ordered(void**)
+{
+	fixture f(4);
+	auto    src = f.node(source_id);
+	auto    mix = f.node(mix_id);
+	auto    snk = f.sink();
+	// Four branches of two adds each; every one needs the source of the same tick.
+	for (int i = 0; i < 4; ++i) {
+		auto first  = f.with_int(add_id, "add", 10);
+		auto second = f.with_int(add_id, "add", 100);
+		f.g->connect({src, "out"}, {first, "in"});
+		f.g->connect({first, "out"}, {second, "in"});
+		f.g->connect({second, "out"}, {mix, "in." + std::to_string(i)});
+	}
+	f.g->connect({mix, "out"}, {snk, "in"});
+	f.compile_now();
+
+	constexpr int count = 1000;
+	for (int k = 0; k < count; ++k) {
+		f.exec->tick(snk, at(60, k));
+	}
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), count);
+	for (int k = 0; k < count; ++k) {
+		// The source counts its runs: the payload of tick k is k + 1, never the fallback 0.
+		assert_int_equal(rec[k].second, 4 * (k + 1 + 110));
+	}
+	assert_int_equal(f.runs(source_id), count);
+	assert_int_equal(f.runs(add_id), 8 * count);
+}
+
+static void test_concurrent_roots_same_time(void**)
+{
+	fixture f(8);
+	auto    src = f.node(source_id);
+	auto    a   = f.sink(60);
+	auto    b   = f.sink(60);
+	auto    add = f.with_int(add_id, "add", 1);
+	auto    sub = f.with_int(add_id, "add", 2);
+	f.g->connect({src, "out"}, {add, "in"});
+	f.g->connect({src, "out"}, {sub, "in"});
+	f.g->connect({add, "out"}, {a, "in"});
+	f.g->connect({sub, "out"}, {b, "in"});
+	f.compile_now();
+
+	constexpr int count = 10000;
+	std::barrier  sync(2);
+	auto          run = [&](node_id root) {
+		for (int i = 0; i < count; ++i) {
+			sync.arrive_and_wait();
+			f.exec->tick(root, at(60, i));
+		}
+	};
+	std::thread first(run, a);
+	std::thread second(run, b);
+	first.join();
+	second.join();
+	assert_int_equal(f.runs(source_id), count);
+	assert_int_equal(f.runs(add_id), 2 * count);
+	assert_int_equal(f.runs(sink_id), 2 * count);
+}
+
+static void test_throwing_branch_completes_tick(void**)
+{
+	fixture f(4);
+	auto    src   = f.node(source_id);
+	auto    bad   = f.node(throw_id);
+	auto    good  = f.with_int(add_id, "add", 5);
+	auto    mix   = f.node(mix_id);
+	auto    snk   = f.sink();
+	auto    ts    = data::create();
+	ts->set_bool("throw", true);
+	f.g->set_settings(bad, ts);
+	f.g->connect({src, "out"}, {bad, "in"});
+	f.g->connect({src, "out"}, {good, "in"});
+	f.g->connect({bad, "out"}, {mix, "in.0"});
+	f.g->connect({good, "out"}, {mix, "in.1"});
+	f.g->connect({mix, "out"}, {snk, "in"});
+	f.compile_now();
+
+	for (int k = 0; k < 20; ++k) {
+		f.exec->tick(snk, at(60, k));
+	}
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 20);
+	// The throwing node gives the fallback (0); the other branch is unaffected.
+	assert_int_equal(rec[0].second, 1 + 5);
+	assert_int_equal(rec[19].second, 20 + 5);
+	// Disabled after the first throw.
+	assert_int_equal(f.runs(throw_id), 1);
+}
+
+static void test_tick_after_stop_runs_serially(void**)
+{
+	fixture f(3);
+	auto    src = f.node(source_id);
+	auto    a   = f.with_int(add_id, "add", 1);
+	auto    b   = f.with_int(add_id, "add", 2);
+	auto    mix = f.node(mix_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {a, "in"});
+	f.g->connect({src, "out"}, {b, "in"});
+	f.g->connect({a, "out"}, {mix, "in.0"});
+	f.g->connect({b, "out"}, {mix, "in.1"});
+	f.g->connect({mix, "out"}, {snk, "in"});
+	f.compile_now();
+
+	f.exec->tick(snk, at(60, 0));
+	f.exec->stop();
+	f.exec->stop(); // idempotent
+	// Documented: a tick after stop() does not hang, it runs on the calling thread alone.
+	f.exec->tick(snk, at(60, 1));
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 2);
+	assert_int_equal(rec[1].second, (2 + 1) + (2 + 2));
+}
+
+int main()
+{
+	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_independent_branches_overlap),
+		cmocka_unit_test(test_dependent_nodes_ordered),
+		cmocka_unit_test(test_concurrent_roots_same_time),
+		cmocka_unit_test(test_throwing_branch_completes_tick),
+		cmocka_unit_test(test_tick_after_stop_runs_serially),
+	};
+	return cmocka_run_group_tests(tests, nullptr, nullptr);
+}

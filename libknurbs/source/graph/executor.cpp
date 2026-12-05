@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <thread>
 #include <set>
 #include <string>
 #include <string_view>
@@ -10,6 +11,7 @@
 #include "dispatch.hpp"
 #include "executor-impl.hpp"
 #include "knurbs/error.hpp"
+#include "knurbs/thread.hpp"
 #include "plan-impl.hpp"
 
 namespace knurbs::graph {
@@ -57,6 +59,18 @@ namespace knurbs::graph {
 			: core_(c), store_(std::move(store)), history_(std::max<std::uint32_t>(opts.history, 1))
 		{
 			options_ = std::move(opts);
+
+			// 0 workers means one fewer than the hardware threads (the ticking thread is the other), at least 1.
+			std::uint32_t count = options_.workers;
+			if (count == 0) {
+				auto hw = std::thread::hardware_concurrency();
+				count   = hw > 1 ? hw - 1 : 1;
+			}
+			worker_count_ = count;
+			workers_.reserve(count);
+			for (std::uint32_t i = 0; i < count; ++i) {
+				workers_.emplace_back([this, i] { worker_main(i); });
+			}
 		}
 
 		void executor_impl::destroy() noexcept
@@ -133,7 +147,23 @@ namespace knurbs::graph {
 				root_run run;
 				run.deferred = sched.deferred;
 				for (auto& id : sched.nodes) {
-					run.nodes.push_back(result->nodes.at(id));
+					auto& n = result->nodes.at(id);
+					run.nodes.push_back(n);
+					if (n->breaks_cycles) {
+						run.breakers.push_back(n);
+					}
+				}
+				for (auto& group : impl.independent_groups(root)) {
+					std::vector<ref<exec_node>> level;
+					for (auto& id : group) {
+						auto& n = result->nodes.at(id);
+						if (!n->breaks_cycles) {
+							level.push_back(n);
+						}
+					}
+					if (!level.empty()) {
+						run.levels.push_back(std::move(level));
+					}
 				}
 				result->roots.emplace(root, std::move(run));
 			}
@@ -169,22 +199,106 @@ namespace knurbs::graph {
 			}
 
 			// Nodes that break cycles output what their inputs were before this tick, so they need nothing of this tick
-			// and run first; their consumers may come before them in the schedule. The rest runs in schedule order, the
-			// deferred section after the root.
+			// and run first; their consumers may come in an earlier level. Then the levels in order, each one's nodes
+			// concurrently, the deferred section's levels after the root's.
 			tick_values local;
-			for (auto& n : it->second.nodes) {
-				if (n->breaks_cycles) {
-					evaluate(n, t, local);
+			auto        merge = [&](const std::vector<ref<exec_node>>& nodes, std::vector<value_map>&& outputs) {
+				for (std::size_t i = 0; i < nodes.size(); ++i) {
+					local.insert_or_assign(nodes[i]->id, std::move(outputs[i]));
 				}
+			};
+			if (!it->second.breakers.empty()) {
+				merge(it->second.breakers, run_level(p, it->second.breakers, t, local));
 			}
-			for (auto& n : it->second.nodes) {
-				if (!n->breaks_cycles) {
-					evaluate(n, t, local);
+			for (auto& level : it->second.levels) {
+				merge(level, run_level(p, level, t, local));
+			}
+		}
+
+		void level_job::work()
+		{
+			for (;;) {
+				std::size_t i = next.fetch_add(1);
+				if (i >= nodes->size()) {
+					return;
+				}
+				std::exception_ptr failure;
+				try {
+					results[i] = owner->evaluate((*nodes)[i], t, *local);
+				} catch (...) {
+					failure = std::current_exception();
+				}
+				std::lock_guard guard(lock);
+				if (failure && !error) {
+					error = failure;
+				}
+				if (--remaining == 0) {
+					finished.notify_all();
 				}
 			}
 		}
 
-		void executor_impl::evaluate(const ref<exec_node>& n, timestamp t, tick_values& local)
+		std::vector<value_map> executor_impl::run_level(
+			const ref<prepared_plan>& p, const std::vector<ref<exec_node>>& nodes, timestamp t, const tick_values& local)
+		{
+			if (nodes.size() == 1) {
+				std::vector<value_map> one;
+				one.push_back(evaluate(nodes.front(), t, local));
+				return one;
+			}
+
+			auto job       = std::make_shared<level_job>();
+			job->nodes     = &nodes;
+			job->keep      = p;
+			job->owner     = this;
+			job->t         = t;
+			job->local     = &local;
+			job->results.resize(nodes.size());
+			job->remaining = nodes.size();
+
+			// Ask for as many helpers as there is work for besides this thread, one wake-up each. After stop() nobody is
+			// asked: the calling thread does it all.
+			{
+				std::lock_guard guard(pool_lock_);
+				if (!stopping_) {
+					std::size_t helpers = std::min<std::size_t>(nodes.size() - 1, worker_count_);
+					for (std::size_t i = 0; i < helpers; ++i) {
+						queue_.push_back(job);
+						pool_wake_.notify_one();
+					}
+				}
+			}
+
+			job->work();
+			std::unique_lock guard(job->lock);
+			job->finished.wait(guard, [&] { return job->remaining == 0; });
+			if (job->error) {
+				std::rethrow_exception(job->error);
+			}
+			return std::move(job->results);
+		}
+
+		void executor_impl::worker_main(std::uint32_t index)
+		{
+			thread::set_current_name("knurbs-graph-" + std::to_string(index));
+			for (;;) {
+				std::shared_ptr<level_job> job;
+				{
+					std::unique_lock guard(pool_lock_);
+					pool_wake_.wait(guard, [&] { return stopping_ || !queue_.empty(); });
+					if (stopping_) {
+						return;
+					}
+					job = std::move(queue_.front());
+					queue_.pop_front();
+				}
+				// A job may be complete already (the others were quicker): work() then finds nothing to claim and does
+				// not touch the tick's data.
+				job->work();
+			}
+		}
+
+		value_map executor_impl::evaluate(const ref<exec_node>& n, timestamp t, const tick_values& local)
 		{
 			value_map inputs;
 			{
@@ -193,12 +307,11 @@ namespace knurbs::graph {
 				auto&            cache = n->state->cache;
 				auto             it    = find_entry(cache, t);
 				while (it != cache.end() && it->state == entry_state::running) {
-					done_.wait(lock);
+					n->state->done.wait(lock);
 					it = find_entry(cache, t);
 				}
 				if (it != cache.end() && it->state == entry_state::done) {
-					local.insert_or_assign(n->id, it->outputs);
-					return;
+					return it->outputs;
 				}
 				if (it == cache.end()) {
 					it = cache.insert(cache.end(), cache_entry{t, entry_state::pending, {}});
@@ -253,7 +366,7 @@ namespace knurbs::graph {
 				std::lock_guard lock(mutex_);
 				finish(*n, t, outputs, trash);
 			}
-			local.insert_or_assign(n->id, std::move(outputs));
+			return outputs;
 		}
 
 		void executor_impl::reconcile(node_runtime& state, const ref<node_instance>& instance, garbage& trash)
@@ -331,7 +444,7 @@ namespace knurbs::graph {
 				}
 			}
 
-			done_.notify_all();
+			n.state->done.notify_all();
 		}
 
 		value executor_impl::result(const endpoint& output, timestamp t) const
@@ -352,7 +465,15 @@ namespace knurbs::graph {
 
 		void executor_impl::stop() noexcept
 		{
-			// No workers yet: a tick runs on the calling thread.
+			std::lock_guard serial(stop_lock_);
+			{
+				std::lock_guard guard(pool_lock_);
+				stopping_ = true;
+				queue_.clear();
+			}
+			pool_wake_.notify_all();
+			// Ticks that are running finish on their own threads; the jthreads join here.
+			workers_.clear();
 		}
 
 		std::vector<executor::node_timing> executor_impl::timings() const
