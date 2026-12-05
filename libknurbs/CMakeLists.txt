@@ -74,6 +74,7 @@ target_sources(
     source/registry-impl.hpp
     source/registry.cpp
     source/thread.cpp
+    source/uuid.cpp
     source/version.cpp
 )
 
