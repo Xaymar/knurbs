@@ -719,13 +719,15 @@ namespace knurbs::graph {
 				if (it != cache.end() && it->state == entry_state::done) {
 					return it->outputs;
 				}
+				// What may throw (allocating) comes before the entry is claimed: a claimed entry is only ever left by
+				// finish(), or waiters would wait forever.
+				if (n->breaks_cycles) {
+					inputs = captured_inputs(*n, t, trash);
+				}
 				if (it == cache.end()) {
 					it = cache.insert(cache.end(), cache_entry{t, n->result_gen, entry_state::pending, {}});
 				}
 				it->state = entry_state::running;
-				if (n->breaks_cycles) {
-					inputs = captured_inputs(*n, t, trash);
-				}
 			}
 
 			value_map outputs;
