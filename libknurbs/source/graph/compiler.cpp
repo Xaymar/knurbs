@@ -209,8 +209,17 @@ namespace knurbs::graph {
 			try {
 				ni.flags = nt->flags();
 				if ((ni.flags & node_flags::clock_root) == node_flags::clock_root) {
-					auto r = nt->clock_rate(*rec.settings);
-					if (!r || r->num <= 0 || r->den <= 0 || r->num > r->den * 1'000'000'000) {
+					auto r     = nt->clock_rate(*rec.settings);
+					bool valid = false;
+					if (r) {
+						// Checked as tick_time() checks it; a period that does not fit a timestamp is not valid either.
+						try {
+							tick_time(*r, 1);
+							valid = true;
+						} catch (const error::exception&) {
+						}
+					}
+					if (!valid) {
 						throw error::invalid_argument("clock root without a valid rate");
 					}
 					ni.clock = *r;

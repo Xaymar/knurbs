@@ -377,7 +377,7 @@ class fake_sink final : public fakes_detail::fake_type {
 	}
 	std::optional<rate> clock_rate(const knurbs::data& settings) const override
 	{
-		return rate{fakes_detail::int_or(settings, "fps", 60), 1};
+		return rate{fakes_detail::int_or(settings, "fps", 60), fakes_detail::int_or(settings, "den", 1)};
 	}
 	port_set ports(const knurbs::data&) const override
 	{

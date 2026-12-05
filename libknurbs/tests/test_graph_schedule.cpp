@@ -242,10 +242,38 @@ static void test_not_a_root_throws(void**)
 	KNURBS_ASSERT_THROWS(p->independent_groups(src), knurbs::error::invalid_argument);
 }
 
+// A clock root's rate is checked like tick_time() checks it: an invalid one disables the root, a valid one with a
+// large denominator (which `den * 1'000'000'000` would overflow) does not.
+static void test_root_rate_checked(void**)
+{
+	auto root_with = [](std::int64_t num, std::int64_t den) {
+		fixture f;
+		auto    src = f.node(source_id);
+		auto    s   = knurbs::data::create();
+		s->set_int("fps", num);
+		s->set_int("den", den);
+		auto snk = f.node(sink_id, s);
+		f.g->connect({src, "out"}, {snk, "in"});
+		auto p = f.compile_now();
+		for (auto& d : p->disabled()) {
+			if (d.node == snk) {
+				return d.message;
+			}
+		}
+		return std::string();
+	};
+	assert_string_equal(root_with(0, 1).c_str(), "node type com.example.fake.sink failed: clock root without a valid rate");
+	assert_string_equal(root_with(30, 0).c_str(), "node type com.example.fake.sink failed: clock root without a valid rate");
+	assert_string_equal(root_with(2'000'000'000, 1).c_str(), "node type com.example.fake.sink failed: clock root without a valid rate");
+	assert_string_equal(root_with(1'000'000'000, 1).c_str(), "");
+	assert_string_equal(root_with(30, 10'000'000'000).c_str(), "");
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_roots_listed_with_rates),
+		cmocka_unit_test(test_root_rate_checked),
 		cmocka_unit_test(test_disabled_root_not_listed),
 		cmocka_unit_test(test_schedule_only_upstream),
 		cmocka_unit_test(test_deferred_section),
