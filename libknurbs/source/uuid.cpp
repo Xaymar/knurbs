@@ -23,6 +23,8 @@ namespace knurbs {
 			}
 		};
 
+		// The one exception to the rule against process-wide mutable state: UUIDv7 IDs are unique (and monotonic within a
+		// millisecond) only if every caller in the process draws from the same generator, whichever core it belongs to.
 		v7_state& state()
 		{
 			static v7_state s;
