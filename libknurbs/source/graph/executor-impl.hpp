@@ -22,6 +22,8 @@
 #include "knurbs/ref.hpp"
 #include "knurbs/thread.hpp"
 
+#include "instance-holder.hpp"
+
 namespace knurbs::graph::detail {
 
 	// The state of a cached result: claimed by nobody yet, being evaluated by one thread (others wait), or there.
@@ -76,29 +78,10 @@ namespace knurbs::graph::detail {
 		std::string   settings_json;
 		std::uint64_t settings_gen = 0;
 
-		// Lifecycle of the instance, guarded by `lock` and waited on with `life_changed`. Calls into one instance are
-		// ordered: activate, (process)*, deactivate, activate, ...; an activate or deactivate in flight excludes every
-		// other call, and deactivate waits for the processes in flight.
-		enum class life_state : std::uint8_t {
-			inactive,
-			activating,
-			active,
-			deactivating,
-		};
-		// What a thread that wants to process gets told to do.
-		enum class step : std::uint8_t {
-			skip,     // do not process (disabled, no instance, or an instance of a plan that was replaced)
-			run,      // process now; call end_process() afterwards
-			activate, // call activate() on the instance, then finish_transition(ok)
-		};
-		life_state                      life = life_state::inactive;
-		ref<node_instance>              life_instance; // the instance `life` is about
-		std::uint32_t                   in_flight = 0; // process calls running
-		std::uint32_t                   users     = 0; // ticks that have this node in their activity
-		ref<node_instance>              current;       // the instance of the current plan; empty once the node left it
-		std::condition_variable         life_changed;
-		// The latest tick time at which some root used the node.
-		timestamp last_active = 0;
+		// Ticks that have this node in their activity, and the latest tick time at which some root used it. The
+		// lifecycle itself belongs to each instance (instance_holder).
+		std::uint32_t users       = 0;
+		timestamp     last_active = 0;
 
 		void record_run(std::int64_t ns) noexcept;
 		// Records that the node threw, if `gen` is still the generation of its settings (a plan with other settings was
@@ -107,29 +90,19 @@ namespace knurbs::graph::detail {
 		bool fail(const char* what, std::uint64_t gen) noexcept;
 		bool is_failed() const noexcept;
 		// Called when a plan is prepared: returns the generation of `json`, a new one when the settings changed, which
-		// re-enables a failed node (and so makes it activate() again).
-		std::uint64_t settle(std::string json);
+		// re-enables a failed node (`reenabled` is set then: its instance activates again).
+		std::uint64_t settle(std::string json, bool& reenabled);
 		// Called when a plan is prepared: returns the result generation for `key` (what the node's results depend on:
 		// its instance, settings and inputs, with their result generations), a new one when `key` changed.
 		std::uint64_t result_generation(std::string key);
-		// Called when a plan becomes the current one: `instance` (empty: the node left the plan) becomes the current
-		// instance. The previous one is moved to `dropped`, to be released without locks held.
-		void make_current(const ref<node_instance>& instance, std::vector<ref<node_instance>>& dropped);
+		// Called when the node left the current plan: should it come back, its old results are not served.
+		void left_plan() noexcept;
 		// A tick takes the node into its activity at `t`, and leaves it again.
 		void enter(timestamp t) noexcept;
 		void leave() noexcept;
-		// Decides what a thread that wants to run `instance` does next; waits while another thread is in transition,
-		// or while an instance that `instance` replaced is still activated (the destruction queue deactivates it).
-		step begin_process(const ref<node_instance>& instance);
-		void end_process() noexcept;
-		// Ends the activate (`ok`: it returned) or deactivate transition begun by begin_process or a claim.
-		void finish_transition(bool ok) noexcept;
-		// Claims deactivate() when the node is activated for `instance`, which is still its current instance, nobody is
-		// running or using it, and it was last used before `limit`.
-		bool claim_idle(const ref<node_instance>& instance, timestamp limit);
-		// Claims deactivate() of a retired `instance`: false at once when another instance (or none) is activated,
-		// otherwise it waits for a transition or the processes of `instance` in flight, then claims it.
-		bool claim_retire(const ref<node_instance>& instance);
+		// Claims deactivate() of `holder` (see instance_holder::claim_idle) when no tick uses the node and it was last
+		// used before `limit`.
+		bool claim_idle(instance_holder& holder, timestamp limit) noexcept;
 	};
 
 	// Where an input's value comes from.
@@ -153,7 +126,8 @@ namespace knurbs::graph::detail {
 		node_id                     id;
 		std::string                 type_id;
 		const node_record*          record = nullptr; // in the plan's snapshot, which the prepared plan holds
-		ref<node_instance>          instance;
+		ref<instance_holder>        holder;           // the instance with its lifecycle
+		ref<node_instance>          instance;         // holder->instance
 		ref<node_runtime>           state;
 		bool                        breaks_cycles = false;
 		bool                        keep_active   = false; // the setting `keep-active`
@@ -284,9 +258,6 @@ namespace knurbs::graph::detail {
 		};
 
 		ref<prepared_plan> prepare(const ref<plan>& p);
-		// Hands the instances of `old` that `fresh` does not run to the destruction queue, which deactivates them once
-		// their processes are done and then releases them (with `old`).
-		void retire(ref<prepared_plan> old, const prepared_plan& fresh);
 		// Under no lock: forgets the state of the nodes that are not in the current plan and that nothing else holds.
 		void prune_states();
 		// A plan became stale: recompile_needed is called once for it on a worker, without executor locks.

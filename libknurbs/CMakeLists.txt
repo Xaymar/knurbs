@@ -68,6 +68,8 @@ target_sources(
     source/graph/executor.cpp
     source/graph/graph-impl.hpp
     source/graph/graph.cpp
+    source/graph/instance-holder.cpp
+    source/graph/instance-holder.hpp
     source/graph/instance-store.cpp
     source/graph/instance-store.hpp
     source/graph/node.cpp

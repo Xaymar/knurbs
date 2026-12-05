@@ -47,9 +47,11 @@ namespace knurbs::graph {
 	// Lifecycle: calls into one instance are ordered activate, process*, deactivate, activate, ... An instance gets
 	// activate() before its first process (and the first one after a deactivate()). It gets deactivate() when no root
 	// has used it for longer than the slowest root's period (checked at tick boundaries, on whichever thread ticks), or
-	// when a plan swap retired it (see set_plan); a deactivate() waits for the instance's processes in flight. An
-	// instance that replaced a retired one that is still activated waits with its activate() until that one was
-	// deactivated.
+	// when a plan swap retired it (see set_plan); a deactivate() waits for the instance's processes in flight. The
+	// lifecycle is per instance: an instance that replaced another one of its node activates and runs without waiting
+	// for the old one to be deactivated, so two instances of one node may briefly overlap across a swap (the old one
+	// finishing the processes of ticks that started before it, the new one starting). A tick never waits for the
+	// destruction queue.
 	//
 	// Plan swaps: set_plan() takes effect at tick boundaries. A tick that has started finishes on the plan it started
 	// with; the next tick of any root uses the newest plan. Nodes that stay in the plan keep their instances, and with
@@ -95,10 +97,11 @@ namespace knurbs::graph {
 		// compile took from the store) are run. Calls are serialised: the plan of the last call is the current one.
 		//
 		// Does not block on running processes. The instances of the previous plan that `p` does not run (their node
-		// left, or got a new instance) are retired on the core's destruction queue: a task there waits for their
-		// processes in flight, calls deactivate() on those that are activated, and releases them. Plans are deleted on
-		// the destruction queue too, so an instance is never released on a ticking thread. Once the core has shut down
-		// (its queue is stopped) the retiring runs on the calling thread instead, after set_plan has let go of its locks.
+		// left, or got a new instance) are retired: one that is activated gets deactivate() on the core's destruction
+		// queue once it has no process in flight (the task is queued by set_plan, or by the process that ends last; the
+		// queue never waits for a process). Plans are deleted on the destruction queue too, so an instance is never
+		// released on a ticking thread. Once the core has shut down (its queue is stopped) the deactivate() runs on the
+		// calling thread instead, after set_plan has let go of its locks (or on the thread whose process ended last).
 		void set_plan(ref<plan> p);
 
 		// Runs root's schedule for time `t`, including its deferred section, and returns when it has run. Throws

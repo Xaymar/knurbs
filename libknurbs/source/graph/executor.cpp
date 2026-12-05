@@ -42,20 +42,17 @@ namespace knurbs::graph {
 			return true;
 		}
 
-		std::uint64_t node_runtime::settle(std::string json)
+		std::uint64_t node_runtime::settle(std::string json, bool& reenabled)
 		{
 			std::lock_guard guard(lock);
+			reenabled = false;
 			if (settings_gen == 0 || json != settings_json) {
 				settings_json = std::move(json);
 				++settings_gen;
 				if (failed) {
-					// Re-enabled: it activates again (a failed node got no deactivate()).
 					failed = false;
 					failure.clear();
-					if (life == life_state::active) {
-						life = life_state::inactive;
-						life_instance = {};
-					}
+					reenabled = true;
 				}
 			}
 			return settings_gen;
@@ -71,15 +68,10 @@ namespace knurbs::graph {
 			return result_gen;
 		}
 
-		void node_runtime::make_current(const ref<node_instance>& instance, std::vector<ref<node_instance>>& dropped)
+		void node_runtime::left_plan() noexcept
 		{
 			std::lock_guard guard(lock);
-			if (!instance) {
-				result_key.clear(); // the node left: if it comes back, its old results are not served
-			}
-			if (current.get() != instance.get()) {
-				dropped.push_back(std::exchange(current, instance));
-			}
+			result_key.clear();
 		}
 
 		void node_runtime::enter(timestamp t) noexcept
@@ -95,89 +87,11 @@ namespace knurbs::graph {
 			--users;
 		}
 
-		node_runtime::step node_runtime::begin_process(const ref<node_instance>& instance)
+		bool node_runtime::claim_idle(instance_holder& holder, timestamp limit) noexcept
 		{
-			std::unique_lock guard(lock);
-			for (;;) {
-				if (!instance || failed) {
-					return step::skip;
-				}
-				switch (life) {
-				case life_state::activating:
-				case life_state::deactivating:
-					life_changed.wait(guard);
-					continue;
-				case life_state::active:
-					if (life_instance.get() == instance.get()) {
-						++in_flight;
-						return step::run;
-					}
-					if (current.get() != instance.get()) {
-						return step::skip; // `instance` was replaced and its deactivate() is due
-					}
-					// An instance that `instance` replaced is still activated: the destruction queue deactivates it
-					// (after its processes), then `instance` activates.
-					life_changed.wait(guard);
-					continue;
-				case life_state::inactive:
-					if (current.get() != instance.get()) {
-						return step::skip;
-					}
-					life          = life_state::activating;
-					life_instance = instance;
-					return step::activate;
-				}
-			}
-		}
-
-		void node_runtime::end_process() noexcept
-		{
+			// Under `lock`, so that no tick enters the node between the check and the claim.
 			std::lock_guard guard(lock);
-			--in_flight;
-			life_changed.notify_all();
-		}
-
-		void node_runtime::finish_transition(bool ok) noexcept
-		{
-			std::lock_guard guard(lock);
-			if (life == life_state::activating && ok) {
-				life = life_state::active;
-			} else {
-				life          = life_state::inactive;
-				life_instance = {};
-			}
-			life_changed.notify_all();
-		}
-
-		bool node_runtime::claim_idle(const ref<node_instance>& instance, timestamp limit)
-		{
-			std::lock_guard guard(lock);
-			if (!instance || life != life_state::active || life_instance.get() != instance.get() || current.get() != instance.get() || in_flight > 0 || users > 0 || last_active >= limit) {
-				return false;
-			}
-			life = life_state::deactivating;
-			return true;
-		}
-
-		bool node_runtime::claim_retire(const ref<node_instance>& instance)
-		{
-			std::unique_lock guard(lock);
-			for (;;) {
-				// Another instance (or none) is activated: `instance` is not, and never will be again (it is not current),
-				// so there is nothing to wait for; in particular not for the processes of the instance that replaced it.
-				if (!instance || life_instance.get() != instance.get()) {
-					return false;
-				}
-				if (life == life_state::activating || life == life_state::deactivating || (life == life_state::active && in_flight > 0)) {
-					life_changed.wait(guard);
-					continue;
-				}
-				if (life != life_state::active) {
-					return false;
-				}
-				life = life_state::deactivating;
-				return true;
-			}
+			return users == 0 && last_active < limit && holder.claim_idle();
 		}
 
 		bool node_runtime::is_failed() const noexcept
@@ -187,23 +101,6 @@ namespace knurbs::graph {
 		}
 
 		namespace {
-
-			// Calls deactivate() on an instance that is no longer the node's current one (replaced, or its node left the
-			// plan). A throw cannot disable the node here: it belongs to the instance that took its place. No lock held.
-			void deactivate_retired(const ref<log::logger>& logger, node_id id, const ref<node_instance>& instance) noexcept
-			{
-				try {
-					instance->deactivate();
-				} catch (const std::exception& e) {
-					if (logger) {
-						try {
-							logger->write(log::level::warning, "graph: node " + id.to_string() + ": deactivate() of a replaced instance threw: " + e.what());
-						} catch (...) {
-						}
-					}
-				} catch (...) {
-				}
-			}
 
 			std::vector<cache_entry>::iterator find_entry(std::vector<cache_entry>& cache, timestamp t, std::uint64_t gen)
 			{
@@ -302,8 +199,9 @@ namespace knurbs::graph {
 				n->id            = rec.id;
 				n->type_id       = rec.type_id;
 				n->record        = &rec;
-				if (auto i = impl.instances.find(rec.id); i != impl.instances.end()) {
-					n->instance = i->second;
+				if (auto i = impl.instances.find(rec.id); i != impl.instances.end() && i->second) {
+					n->holder   = i->second;
+					n->instance = n->holder->instance;
 				}
 				n->state         = states.at(rec.id);
 				n->breaks_cycles = impl.breakers.contains(rec.id);
@@ -318,7 +216,12 @@ namespace knurbs::graph {
 					}
 				}
 				n->logger        = logger_;
-				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string());
+				bool reenabled   = false;
+				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string(), reenabled);
+				if (reenabled && n->holder) {
+					// A node that threw got no deactivate(): its instance activates again.
+					n->holder->forget_activation();
+				}
 				for (auto& pin : rec.pins) {
 					if (pin.output) {
 						continue;
@@ -420,94 +323,66 @@ namespace knurbs::graph {
 			// One swap at a time, so that the plan swapped in last is also the one whose instances are current. No
 			// plugin code runs under these locks: retiring (which runs deactivate() here once the destruction queue is
 			// stopped) comes after them.
-			ref<prepared_plan>              fresh;
-			ref<prepared_plan>              old;
-			std::vector<ref<node_instance>> dropped; // released after the locks; the plans still hold them
+			ref<prepared_plan>                fresh;
+			ref<prepared_plan>                old;
+			std::vector<ref<instance_holder>> retired; // activated and idle: deactivated on the destruction queue
+			bool                              any_retired = false;
 			{
 				std::lock_guard serial(plan_lock_);
 				fresh = prepare(p);
 				std::lock_guard lock(mutex_);
 				old = std::exchange(current_, fresh);
 				for (auto& [id, n] : fresh->nodes) {
-					n->state->make_current(n->instance, dropped);
+					if (n->holder) {
+						n->holder->set_current(true);
+					}
 				}
 				if (old) {
 					for (auto& [id, n] : old->nodes) {
-						if (!fresh->nodes.contains(id)) {
-							n->state->make_current({}, dropped);
+						auto now = fresh->nodes.find(id);
+						if (now == fresh->nodes.end()) {
+							n->state->left_plan();
+						}
+						if (!n->holder || (now != fresh->nodes.end() && now->second->holder.get() == n->holder.get())) {
+							continue;
+						}
+						// The node left the plan or got a new instance: a call of a tick that still runs `old` deactivates
+						// it when it ends, if that is not done here.
+						any_retired = true;
+						if (n->holder->set_current(false)) {
+							retired.push_back(n->holder);
 						}
 					}
 				}
 			}
-			dropped.clear();
-			if (old) {
-				retire(std::move(old), *fresh);
+			for (auto& h : retired) {
+				h->retire();
 			}
-		}
-
-		void executor_impl::retire(ref<prepared_plan> old, const prepared_plan& fresh)
-		{
-			struct retiree {
-				node_id            id;
-				ref<node_runtime>  state;
-				ref<node_instance> instance;
-			};
-			// Runs on the destruction queue. Ticks that started on `old` may still run its instances: deactivate()
-			// waits for their processes, and the instances go with `old`, which is deleted on the queue too.
-			struct job {
-				ref<log::logger>        logger;
-				ref<thread::task_queue> queue;
-				weak<executor>          owner;
-				ref<prepared_plan>      plan;
-				std::vector<retiree>    list;
-
-				void run() noexcept
-				{
-					for (auto& r : list) {
-						if (r.state->claim_retire(r.instance)) {
-							deactivate_retired(logger, r.id, r.instance);
-							r.state->finish_transition(true);
-						}
-					}
-					list.clear();
-					// When this was the last reference, the plan's delete is queued now. The states of nodes that left
-					// are forgotten after it, once nothing holds them.
-					plan = {};
-					auto prune = [owner = std::move(owner)] {
-						if (auto e = owner.lock()) {
-							static_cast<executor_impl&>(*e).prune_states();
-						}
-					};
-					try {
-						queue->post(prune);
-					} catch (...) {
-						prune();
-					}
-				}
-			};
-			auto work    = std::make_shared<job>();
-			work->logger = logger_;
-			work->queue  = destruction_;
-			work->owner  = weak<executor>(ref<executor>::retain(this));
-			for (auto& [id, node] : old->nodes) {
-				auto now = fresh.nodes.find(id);
-				if (!node->instance || (now != fresh.nodes.end() && now->second->instance.get() == node->instance.get())) {
-					continue;
-				}
-				work->list.push_back({id, node->state, node->instance});
-			}
-			if (work->list.empty()) {
+			if (!any_retired) {
 				return; // `old` is deleted on the destruction queue once its last tick lets go of it
 			}
-			work->plan = std::move(old);
-
+			// The states of nodes that left are forgotten after the old plan's delete (queued when the task below drops
+			// the last reference to it), once nothing holds them.
+			auto release = [old = std::move(old), queue = destruction_, owner = weak<executor>(ref<executor>::retain(this))]() mutable {
+				old = {};
+				auto prune = [owner = std::move(owner)] {
+					if (auto e = owner.lock()) {
+						static_cast<executor_impl&>(*e).prune_states();
+					}
+				};
+				try {
+					queue->post(prune);
+				} catch (...) {
+					prune();
+				}
+			};
+			auto task = std::make_shared<decltype(release)>(std::move(release));
 			try {
-				destruction_->post([work] { work->run(); });
-				return;
+				destruction_->post([task] { (*task)(); });
 			} catch (...) {
-				// The queue is stopped (the core has shut down): run it here instead.
+				// The queue is stopped (the core has shut down).
+				(*task)();
 			}
-			work->run();
 		}
 
 		void executor_impl::prune_states()
@@ -632,9 +507,9 @@ namespace knurbs::graph {
 				return;
 			}
 			for (auto& [id, n] : p->nodes) {
-				if (n->state->claim_idle(n->instance, t - p->idle_limit)) {
+				if (n->holder && n->state->claim_idle(*n->holder, t - p->idle_limit)) {
 					dispatch(n, [](node_instance& i) { i.deactivate(); });
-					n->state->finish_transition(true);
+					n->holder->finish_transition(true);
 				}
 			}
 		}
@@ -866,26 +741,27 @@ namespace knurbs::graph {
 					}
 					return nullptr;
 				};
-				// activate() comes before the first process, and before the first one after a deactivate(); other
-				// threads wait for a transition in flight, and deactivate() waits for the processes.
+				// activate() comes before the first process of the instance, and before the first one after a
+				// deactivate(); other threads wait for a transition of the instance in flight, and deactivate() waits for
+				// the processes. Nothing here waits for another instance of the node.
 				bool format_changed = false;
-				for (;;) {
-					auto step = n->state->begin_process(n->instance);
-					if (step == node_runtime::step::skip) {
+				while (n->instance && !n->state->is_failed()) {
+					auto step = n->holder->begin();
+					if (step == instance_holder::step::skip) {
 						break;
 					}
-					if (step == node_runtime::step::activate) {
+					if (step == instance_holder::step::activate) {
 						bool ok = dispatch(n, [](node_instance& i) { i.activate(); });
-						n->state->finish_transition(ok);
+						n->holder->finish_transition(ok);
 						continue;
 					}
 					struct running {
-						node_runtime& state;
+						instance_holder& holder;
 						~running()
 						{
-							state.end_process();
+							holder.end();
 						}
-					} in_flight{*n->state};
+					} in_flight{*n->holder};
 					auto r = dispatch(
 						n,
 						[&](node_instance& instance) {

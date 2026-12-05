@@ -11,6 +11,8 @@
 #include "knurbs/graph/node.hpp"
 #include "knurbs/graph/plan.hpp"
 
+#include "instance-holder.hpp"
+
 namespace knurbs::graph::detail {
 
 	struct root_schedule {
@@ -33,7 +35,7 @@ namespace knurbs::graph::detail {
 		std::set<node_id>                breakers; // the enabled nodes with the breaks_cycles flag
 		// The instances of the enabled nodes, as the compile took them from the store: the plan runs these, whatever the
 		// store holds later.
-		std::map<node_id, ref<node_instance>> instances;
+		std::map<node_id, ref<instance_holder>> instances;
 	};
 
 } // namespace knurbs::graph::detail

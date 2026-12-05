@@ -10,8 +10,10 @@
 #include <utility>
 #include <vector>
 
-#include "knurbs/error.hpp"
+#include "../registry-impl.hpp"
 #include "instance-store.hpp"
+#include "knurbs/core.hpp"
+#include "knurbs/error.hpp"
 #include "plan-impl.hpp"
 #include "subgraph.hpp"
 
@@ -174,8 +176,13 @@ namespace knurbs::graph {
 		const snapshot& snap      = expanded ? *expanded : source;
 		auto&           instances = static_cast<detail::instance_store_impl&>(store);
 		auto& nodes     = snap.nodes();
+		// Instances are retired on the core's destruction queue.
+		const core&             owner  = static_cast<const knurbs::detail::registry_impl&>(types).owner();
+		ref<thread::task_queue> queue  = owner.destruction_queue();
+		ref<log::logger>        logger = owner.logger();
 
 		std::vector<node_info>             info(nodes.size());
+		std::vector<ref<detail::instance_holder>> holders(nodes.size()); // of the nodes whose type is registered
 		std::map<node_id, std::size_t>     index_of;
 		std::map<pin_id, std::size_t>      owner_of;
 		std::map<pin_id, bool>             pin_is_output;
@@ -224,7 +231,7 @@ namespace knurbs::graph {
 						ni.outputs.push_back({p.id, p.key, std::move(type)});
 					}
 				}
-				instances.acquire(rec.id, rec.type_id, ni.type, *rec.settings);
+				holders[i] = instances.acquire(rec.id, rec.type_id, ni.type, *rec.settings, queue, logger);
 			} catch (const std::exception& e) {
 				ni.reason = "node type " + rec.type_id + " failed: " + e.what();
 			} catch (...) {
@@ -346,7 +353,7 @@ namespace knurbs::graph {
 			if (!info[n].reason.empty()) {
 				return;
 			}
-			ref<node_instance> inst = instances.find(nodes[n].id);
+			ref<node_instance> inst = holders[n] ? holders[n]->instance : ref<node_instance>();
 			if (!inst) {
 				return;
 			}
@@ -454,7 +461,7 @@ namespace knurbs::graph {
 				result->disabled.push_back({nodes[i].id, info[i].reason});
 				continue;
 			}
-			result->instances.emplace(nodes[i].id, instances.find(nodes[i].id));
+			result->instances.emplace(nodes[i].id, holders[i]);
 			if (breaks(i)) {
 				result->breakers.insert(nodes[i].id);
 			}

@@ -1,0 +1,76 @@
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+
+#include "knurbs/graph/graph.hpp"
+#include "knurbs/graph/node.hpp"
+#include "knurbs/log.hpp"
+#include "knurbs/object.hpp"
+#include "knurbs/ref.hpp"
+#include "knurbs/thread.hpp"
+
+namespace knurbs::graph::detail {
+
+	// One node instance, as the store, the plans and the executor share it, with the lifecycle of that instance. Calls
+	// into the instance are ordered: activate, (process)*, deactivate, activate, ...; an activate or deactivate in
+	// flight excludes every other call, and a deactivate waits for the calls in flight. Each instance has a lifecycle of
+	// its own: one that replaced another instance of its node activates and runs without waiting for the old one to be
+	// deactivated, so the two may overlap briefly.
+	class instance_holder final : public object {
+		public:
+		// What a thread that wants to call process() is told to do next.
+		enum class step : std::uint8_t {
+			skip,     // do not call it (a retired instance that is not activated)
+			run,      // call it now, then end()
+			activate, // call activate(), then finish_transition(ok)
+		};
+
+		// `queue` (the core's destruction queue) is where a retired instance is deactivated.
+		instance_holder(node_id node, ref<node_instance> instance, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept;
+
+		const node_id            node;
+		const ref<node_instance> instance;
+
+		// Waits while a transition is in flight, then decides.
+		step begin();
+		void end() noexcept;
+		// Ends the activate (`ok`: it returned) or deactivate transition begun by begin() or claim_idle().
+		void finish_transition(bool ok) noexcept;
+		// Claims deactivate() of an activated instance that is not retired and has no call in flight.
+		bool claim_idle() noexcept;
+		// Forgets an activation without a deactivate() (of a node that threw: it activates again once re-enabled).
+		void forget_activation() noexcept;
+
+		// Marks the instance as run by the current plan, or retired from it. Returns true when the caller has to call
+		// retire() once it holds no lock (the instance is activated and idle).
+		bool set_current(bool current) noexcept;
+		// Has a retired, activated instance deactivated on the destruction queue (on the calling thread once the queue
+		// is stopped). A call that is still in flight does it when it ends instead.
+		void retire() noexcept;
+
+		private:
+		ref<thread::task_queue> queue_;
+		ref<log::logger>        logger_;
+
+		enum class life_state : std::uint8_t {
+			inactive,
+			activating,
+			active,
+			deactivating,
+		};
+		mutable std::mutex      lock_;
+		std::condition_variable changed_;
+		life_state              life_           = life_state::inactive;
+		std::uint32_t           in_flight_      = 0;
+		bool                    retired_        = false;
+		bool                    retire_pending_ = false; // a retire task is queued
+
+		// Under lock_: true when a retire task is due now (and marks it queued).
+		bool retire_due() noexcept;
+		// On the destruction queue: deactivates the instance if it is still retired, activated and idle.
+		void run_retire() noexcept;
+	};
+
+} // namespace knurbs::graph::detail

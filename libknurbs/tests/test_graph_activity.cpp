@@ -796,7 +796,8 @@ static void test_removed_node_deactivated(void**)
 	assert_int_equal(f.events->count("a:deactivate"), 1);
 }
 
-// A replaced instance gets deactivate(); the new instance gets activate() before its first process.
+// A replaced instance gets deactivate() (on the destruction queue); the new instance gets activate() before its first
+// process, without waiting for that.
 static void test_replaced_instance_deactivated(void**)
 {
 	fixture f;
@@ -813,7 +814,9 @@ static void test_replaced_instance_deactivated(void**)
 	f.c->registry().add(knurbs::make<probe>(id, "s", f.events), "m2");
 	f.compile_now();
 	f.exec->tick(snk, at(2));
-	assert_true((f.events->all() == std::vector<std::string>{"r:activate", "r:process", "r:process", "r:deactivate", "s:activate", "s:process"}));
+	f.c->destruction_queue()->flush();
+	assert_true((calls_of(*f.events, "r:") == std::vector<std::string>{"r:activate", "r:process", "r:process", "r:deactivate"}));
+	assert_true((calls_of(*f.events, "s:") == std::vector<std::string>{"s:activate", "s:process"}));
 }
 
 int main()

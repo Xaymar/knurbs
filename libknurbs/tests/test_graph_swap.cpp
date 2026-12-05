@@ -81,7 +81,7 @@ namespace {
 		public:
 		std::shared_ptr<lifetime> life = std::make_shared<lifetime>();
 
-		tracked() : fake_type(tracked_id, fakes_detail::pipeline_id) {}
+		explicit tracked(const char* id = tracked_id) : fake_type(id, fakes_detail::pipeline_id) {}
 		port_set ports(const data&) const override
 		{
 			return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
@@ -739,6 +739,82 @@ static void test_retire_inline_outside_plan_lock(void**)
 	f.exec->tick(snk, at(1));
 }
 
+// A tick does not wait for the destruction queue: the instance that replaced an activated one activates and runs while
+// the queue is busy; the replaced one is deactivated once the queue gets to it.
+static void test_tick_does_not_wait_for_queue(void**)
+{
+	fixture               f;
+	constexpr const char* id  = "com.example.tracked-r";
+	auto                  old = knurbs::make<tracked>(id);
+	old->life->queue          = f.c->destruction_queue();
+	f.c->registry().add(old, "m1");
+	auto src = f.node(id);
+	auto snk = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+
+	f.c->registry().remove_module("m1");
+	auto fresh         = knurbs::make<tracked>(id);
+	fresh->life->queue = f.c->destruction_queue();
+	f.c->registry().add(fresh, "m2");
+	auto hold = std::make_shared<std::latch>(1);
+	f.c->destruction_queue()->post([hold] { hold->wait(); });
+	f.compile_now();
+
+	std::atomic<bool> ticked{false};
+	std::thread       ticking([&] {
+		f.exec->tick(snk, at(1));
+		ticked = true;
+	});
+	bool in_time = wait_for([&] { return ticked.load(); }, std::chrono::milliseconds(2000));
+	hold->count_down();
+	ticking.join();
+	assert_true(in_time);
+	assert_int_equal(fresh->stats->activate.load(), 1);
+	assert_true(f.settle([&] { return old->life->deactivated.load() == 1; }));
+	assert_int_equal(fresh->life->deactivated.load(), 0);
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 2);
+	assert_int_equal(rec[1].second, 1);
+}
+
+// The destruction queue does not wait for a process of a retired instance: the process that ends last deactivates it
+// (on the queue).
+static void test_retire_does_not_block_queue(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    w   = f.node(wait_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {w, "in"});
+	f.g->connect({w, "out"}, {snk, "in"});
+	auto snk2 = f.sink();
+	auto src2 = f.node(source_id);
+	f.g->connect({src2, "out"}, {snk2, "in"});
+	f.compile_now();
+
+	auto&       wait_type = f.type<fake_wait>(wait_id);
+	std::thread blocked([&] { f.exec->tick(snk, at(0)); });
+	assert_true(wait_for([&] { return wait_type.stats->process.load() == 1; }));
+	f.g->remove_node(snk);
+	f.g->remove_node(w);
+	f.compile_now();
+
+	std::atomic<bool> flushed{false};
+	std::thread       flushing([&] {
+		f.c->destruction_queue()->flush();
+		flushed = true;
+	});
+	bool in_time = wait_for([&] { return flushed.load(); }, std::chrono::milliseconds(2000));
+	assert_int_equal(wait_type.stats->deactivate.load(), 0);
+	wait_type.gate->count_down();
+	blocked.join();
+	flushing.join();
+	assert_true(in_time);
+	assert_true(f.settle([&] { return wait_type.stats->deactivate.load() == 1; }));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -757,6 +833,8 @@ int main()
 		cmocka_unit_test(test_last_release_on_worker),
 		cmocka_unit_test(test_stop_on_worker),
 		cmocka_unit_test(test_retire_inline_outside_plan_lock),
+		cmocka_unit_test(test_tick_does_not_wait_for_queue),
+		cmocka_unit_test(test_retire_does_not_block_queue),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
