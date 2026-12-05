@@ -196,6 +196,52 @@ namespace {
 		}
 	};
 
+
+	constexpr const char* reentrant_id = "com.example.reentrant";
+
+	// Passes `in` on to `out`; its process() calls back into the executor (result, timings, disabled).
+	class reentrant final : public fakes_detail::fake_type {
+		class instance final : public fakes_detail::fake_instance {
+			std::shared_ptr<knurbs::weak<executor>> exec_;
+			std::shared_ptr<std::atomic<int>>       calls_;
+
+			public:
+			instance(std::shared_ptr<fake_stats> s, std::shared_ptr<knurbs::weak<executor>> e, std::shared_ptr<std::atomic<int>> c)
+				: fake_instance(std::move(s)), exec_(std::move(e)), calls_(std::move(c))
+			{}
+			format_map output_formats(const format_map&, const data& settings) override
+			{
+				return {{"out", fmt("video-cpu", settings)}};
+			}
+			value_map process(process_context& ctx) override
+			{
+				if (auto e = exec_->lock()) {
+					(void)e->result({node_id(), "out"}, ctx.time());
+					(void)e->timings();
+					(void)e->disabled();
+					++*calls_;
+				}
+				return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in"), "video-cpu")}};
+			}
+		};
+
+		public:
+		std::shared_ptr<knurbs::weak<executor>> exec  = std::make_shared<knurbs::weak<executor>>();
+		std::shared_ptr<std::atomic<int>>       calls = std::make_shared<std::atomic<int>>(0);
+
+		reentrant() : fake_type(reentrant_id, fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(stats, exec, calls);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
 	struct fixture {
 		ref<core>           c = core::create(core::options{"config", "cache"});
 		ref<graph>          g;
@@ -691,10 +737,37 @@ static void test_repeat_reverse_iteration_values(void**)
 	assert_int_equal(f.runs(add_id), 4);
 }
 
+// A node may ask the executor about results, timings and failures from its process() (it holds no executor lock
+// while plugin code runs).
+static void test_process_calls_back_into_executor(void**)
+{
+	fixture f;
+	auto    type = knurbs::make<reentrant>();
+	f.c->registry().add(type);
+	*type->exec = knurbs::weak<executor>(f.exec);
+	auto src    = f.node(source_id);
+	auto a      = f.node(reentrant_id);
+	auto b      = f.node(reentrant_id);
+	auto mix    = f.node(mix_id);
+	auto snk    = f.sink();
+	f.g->connect({src, "out"}, {a, "in"});
+	f.g->connect({src, "out"}, {b, "in"});
+	f.g->connect({a, "out"}, {mix, "in.0"});
+	f.g->connect({b, "out"}, {mix, "in.1"});
+	f.g->connect({mix, "out"}, {snk, "in"});
+	f.compile_now();
+	for (std::int64_t k = 0; k < 20; ++k) {
+		f.exec->tick(snk, at(60, k));
+	}
+	assert_int_equal(type->calls->load(), 40);
+	assert_int_equal(f.recorded().size(), 20);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_tick_runs_chain),
+		cmocka_unit_test(test_process_calls_back_into_executor),
 		cmocka_unit_test(test_tick_errors),
 		cmocka_unit_test(test_fan_out_runs_once),
 		cmocka_unit_test(test_two_roots_same_time_once),
