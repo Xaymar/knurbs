@@ -111,6 +111,7 @@ namespace knurbs::graph::detail {
 		std::string key;
 		node_id     node;
 		std::string port;
+		ref<format> fmt; // the format the plan negotiated for the wire; null when there is none
 	};
 
 	// An output that feeds an input of a node that breaks cycles: its values are captured for that node.

@@ -231,7 +231,8 @@ namespace knurbs::graph {
 						continue;
 					}
 					if (auto e = snap.endpoint_of(from->second)) {
-						n->inputs.push_back({pin.key, e->node, e->port});
+						auto f = impl.formats.find({e->node, e->port});
+						n->inputs.push_back({pin.key, e->node, e->port, f != impl.formats.end() ? f->second : ref<format>()});
 					}
 				}
 				result->nodes.emplace(rec.id, std::move(n));
@@ -774,6 +775,11 @@ namespace knurbs::graph {
 							if (auto o = p->second.find(in.port); o != p->second.end()) {
 								v = o->second;
 							}
+						}
+						// The fallback value (no payload) still carries the format the plan negotiated for the wire, so
+						// a node can tell what it replaces (concat counts the items of a list that went missing).
+						if (!v.payload && !v.fmt) {
+							v.fmt = in.fmt;
 						}
 						inputs.insert_or_assign(in.key, std::move(v));
 					}

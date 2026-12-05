@@ -70,7 +70,7 @@ graph; the model itself knows nothing about video or audio.
   from the last one; an index outside the list gives the fallback value, and `plan::warnings()` reports it when the
   length is known); `length` (`list` to `out` of type `control`, a `data` payload with the int `value`; only in the
   pipeline domain, the one with a `control` type); `concat` (variadic `lists`, all lists of one t, joined in slot
-  order; a list input with the fallback value adds nothing); `collect` (made by repeat expansion, like `make-list`).
+  order; a list input with the fallback value adds as many fallback items as the compile counted for it, so later items keep their positions); `collect` (made by repeat expansion, like `make-list`).
 - **Groups and slots**: a node's ports are in groups. A single group is a set of ordinary ports; a variadic group is a
   list of slots (`min`/`max`, optionally `auto_shrink`: a slot left with no wires is removed). Every slot has all of
   the group's ports, which are therefore added and removed together (linked), and its own settings. Port keys hold the

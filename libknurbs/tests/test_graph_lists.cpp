@@ -576,6 +576,33 @@ static void test_concat_order(void**)
 	KNURBS_ASSERT_THROWS(f.g->connect({floats, "out"}, {cat, "lists.2"}), knurbs::error::invalid_argument);
 }
 
+// A list input whose value is the fallback still counts for its compile-time length: a constant-index get behind a
+// concat picks the item the compile said it would.
+static void test_concat_keeps_length_of_fallback_input(void**)
+{
+	fixture f;
+	auto    packed = f.g->add_node(pack_id, data::create()); // reports 2 items, but its process gives nothing
+	auto    s      = data::create();
+	s->set_string("type", "int");
+	s->set_string("format", "k");
+	f.g->connect({f.g->add_node(const_id, s), "out"}, {packed, "items.0"});
+	f.g->connect({f.g->add_node(const_id, s), "out"}, {packed, "items.1"});
+	auto tail = f.g->add_node(make_list, data::create());
+	f.g->connect({f.with(counter_id, "add", 7), "out"}, {tail, "items.0"});
+	auto cat = f.g->add_node(concat_id, data::create());
+	f.g->connect({packed, "out"}, {cat, "lists.0"});
+	f.g->connect({tail, "out"}, {cat, "lists.1"});
+	auto pick = f.get(2);
+	auto rec  = f.g->add_node(int_rec_id, data::create());
+	f.g->connect({cat, "out"}, {pick, "list"});
+	f.g->connect({pick, "out"}, {rec, "in"});
+	auto p = f.compile_now();
+	assert_true(p->warnings().empty());
+	f.exec->tick(rec, 0);
+	assert_true(f.items({cat, "out"}, 0) == std::vector<int>({-1, -1, 7}));
+	assert_true(f.seen(int_rec_id) == std::vector<int>({7}));
+}
+
 // An index outside the list gives the fallback value (the node still runs), and the compile says so when it can tell.
 static void test_get_out_of_range(void**)
 {
@@ -682,6 +709,7 @@ int main()
 		cmocka_unit_test(test_make_list_get_video),
 		cmocka_unit_test(test_length_value),
 		cmocka_unit_test(test_concat_order),
+		cmocka_unit_test(test_concat_keeps_length_of_fallback_input),
 		cmocka_unit_test(test_get_out_of_range),
 		cmocka_unit_test(test_core_lists_not_bridged),
 		cmocka_unit_test(test_file_round_trip),

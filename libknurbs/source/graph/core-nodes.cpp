@@ -460,7 +460,8 @@ namespace knurbs::graph::detail {
 		};
 
 		// Joins the lists of the slots of its group `lists` (each a list of t) into `out`, in slot order. A list input
-		// with the fallback value adds nothing.
+		// with the fallback value adds as many fallback items as the compile counted for it (the executor gives the
+		// fallback value the format of its wire), so the items behind it keep their positions.
 		class concat_type final : public list_node_type {
 			class instance final : public node_instance, public list_node {
 				public:
@@ -501,6 +502,9 @@ namespace knurbs::graph::detail {
 							for (std::size_t i = 0; i < list->size(); ++i) {
 								items.push_back(list->at(i));
 							}
+						} else if (auto* known = dynamic_cast<const list_format*>(v.fmt.get())) {
+							// The fallback value stands for the list the compile counted: as many fallback items.
+							items.resize(items.size() + known->items().size());
 						}
 					}
 					return {{"out", value{value_list::create(std::move(items)), {}}}};
