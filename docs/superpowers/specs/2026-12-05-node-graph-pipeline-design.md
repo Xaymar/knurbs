@@ -63,8 +63,9 @@ on top.
   design reserves a control wire type for them (see Control wires), so they
   can be added without reshaping the graph.
 - A marketplace or download service for templates.
-- Arbitrary user code in templates (scripts, native code). A template is data
-  made of node types that already exist.
+- Native code in templates. A template is data made of node types that
+  already exist. (Sandboxed Luau script nodes come later; see Scripting.)
+- Scripting in the first release. Luau follows after v1 as a bundled plugin.
 - OBS plugin compatibility (still handled by containerization, as in the core
   design).
 
@@ -463,6 +464,28 @@ version only reserves the wire type and the rule that settings are
 addressable by key, so that adding them later doesn't change the node
 interface. My call.
 
+### Scripting with Luau (after v1)
+
+Some people will expect to script things, and the language is Luau (Xaymar,
+2026-12-05). It ships **after the first release, as a bundled plugin** (Xaymar,
+2026-12-05), in line with the plan that the first release has no scripting.
+The design makes room for it now:
+
+- The plugin registers a **script node** type. Its settings hold the Luau
+  source and its declared ports. Its ports are `control` wires (values and
+  events in, values and events out), so a script drives node settings, scene
+  object transforms, the camera, transitions and outputs through the same wires
+  that animation and triggers use.
+- A script never touches frames or GPU resources. Per-pixel work belongs in
+  shader graphs; scripts decide *what happens*, not *how pixels look*.
+- Scripts run on the CPU job pool, once per tick of their rate or once per
+  incoming event, each in its own Luau sandbox with no file, network or OS
+  access unless the user grants it. Each call gets a time budget; a script that
+  runs over is stopped and the node shows an error. That makes a script node
+  in a shared template much safer than native code.
+- Control wires (reserved in the first version) are therefore a precondition
+  for scripting, and should be built before or together with the Luau plugin.
+
 ### Plugins and node types
 
 The `type` interface in the PR #19 registry gains a `node` kind. The planned
@@ -574,6 +597,9 @@ effects as templates and the template file come next, then control wires.
 - Audio follows scenes: scene and transition nodes carry audio (2026-12-05).
 - Graphs reference templates by ID and version instead of copying them
   (2026-12-05).
+- Knurbs is a 3D engine rendering at arbitrary frame rates, with proper scene
+  trees and a node graph on top (2026-12-05).
+- Scripting uses Luau, shipped after v1 as a bundled plugin (2026-12-05).
 - The scene node is a real 3D scene with perspective, orthographic and planar
   (2D painter's order) layers; the 3D modes have an optional ignore-depth
   setting; blending must work properly (2026-12-05).
