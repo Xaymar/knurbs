@@ -869,15 +869,29 @@ namespace knurbs::graph {
 						+ ", not " + domain_id_);
 				}
 				if (nt->version() >= file.type_version) {
+					const char* stage = "ports";
 					try {
 						settings = copy_or_empty(file.settings);
 						if (nt->version() > file.type_version) {
+							stage = "migrate";
 							nt->migrate(*settings, file.type_version);
+							stage = "ports";
 						}
 						ports = nt->ports(*settings);
 						type  = ref<node_type>::retain(nt);
-					} catch (const std::exception&) {
-						type = {};
+					} catch (const std::exception& e) {
+						type             = {};
+						n.missing_reason = std::string(stage)
+							+ (stage == std::string_view("migrate") ? " from type version " + std::to_string(file.type_version) : std::string())
+							+ " failed: " + e.what();
+					}
+				} else {
+					n.missing_reason = "saved with type version " + std::to_string(file.type_version) + ", newer than the installed "
+						+ std::to_string(nt->version());
+				}
+				if (!n.missing_reason.empty()) {
+					if (auto c = core_.lock()) {
+						c->logger()->warning("graph: node {} ({}) loads as missing: {}", file.id.to_string(), file.type_id, n.missing_reason);
 					}
 				}
 			}
@@ -1089,7 +1103,7 @@ namespace knurbs::graph {
 			s->nodes_.reserve(state_.order.size());
 			for (node_id id : state_.order) {
 				const node_state& n = state_.nodes.at(id);
-				node_record       r{n.id, n.type_id, n.type_version, n.settings->clone(), {}, {}, n.bound, n.missing};
+				node_record       r{n.id, n.type_id, n.type_version, n.settings->clone(), {}, {}, n.bound, n.missing, n.missing_reason};
 				auto add_pin_record = [&](pin_id pin) {
 					const pin_state& state = n.pins.at(pin);
 					std::string      key   = key_of(n, state);

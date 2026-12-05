@@ -50,6 +50,7 @@ namespace knurbs::graph::detail {
 		ref<data>      settings;
 		ref<node_type> type; // empty for a missing node
 		bool           missing = false;
+		std::string    missing_reason; // see node_record
 		port_set       ports; // from type->ports(settings)
 		// The pins of the single groups in port order, or the on-demand pins of a missing node.
 		std::vector<pin_id>                             single_pins;

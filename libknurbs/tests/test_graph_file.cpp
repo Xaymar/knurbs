@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,9 @@ namespace {
 		{
 			++migrations;
 			migrated_from = from;
+			if (settings.has("refuse")) {
+				throw std::runtime_error("cannot migrate " + settings.get_string("refuse"));
+			}
 			settings.set_bool("migrated", true);
 		}
 		ref<node_instance> create(const knurbs::data& settings) const override
@@ -73,11 +78,21 @@ namespace {
 	};
 
 	struct fixture {
-		ref<core>             c = core::create(core::options{"config", "cache"});
-		ref<fake_versioned>   versioned = knurbs::make<fake_versioned>();
+		std::vector<std::string> warnings;
+		std::mutex               log_lock;
+		ref<core>                c;
+		ref<fake_versioned>      versioned = knurbs::make<fake_versioned>();
 
 		fixture()
 		{
+			core::options o{"config", "cache"};
+			o.sink = [this](knurbs::log::level l, std::string_view text) noexcept {
+				if (l == knurbs::log::level::warning) {
+					std::lock_guard guard(log_lock);
+					warnings.emplace_back(text);
+				}
+			};
+			c = core::create(std::move(o));
 			register_fakes(*c);
 			c->registry().add(versioned);
 		}
@@ -343,6 +358,35 @@ namespace {
 		assert_string_equal(json_of(*to_data(*g->snapshot())).c_str(), json.c_str());
 	}
 
+	// A node whose type refuses its settings (or is older than the file) loads as missing; the cause is logged and
+	// shows in the diagnostic of the compiled node.
+	void test_missing_node_keeps_cause(void**)
+	{
+		fixture f;
+		auto    node     = knurbs::uuid::generate();
+		auto    out      = knurbs::uuid::generate();
+		auto    settings = data::create();
+		settings->set_string("refuse", "this");
+		auto g = from_data(f.c, *file_with({node_entry(node, versioned_id, 1, settings, {}, {pin_entry(out, "out")})}));
+		assert_true(g->snapshot()->nodes()[0].missing);
+		{
+			std::lock_guard guard(f.log_lock);
+			assert_int_equal(f.warnings.size(), 1);
+			assert_true(f.warnings[0].find("cannot migrate this") != std::string::npos);
+			assert_true(f.warnings[0].find(node.to_string()) != std::string::npos);
+		}
+		auto store = instance_store::create();
+		auto p     = compile(*g->snapshot(), f.c->registry(), *store);
+		assert_int_equal(p->disabled().size(), 1);
+		assert_string_equal(p->disabled()[0].message.c_str(),
+			"missing node type com.example.fake.versioned: migrate from type version 1 failed: cannot migrate this");
+
+		auto newer = from_data(f.c, *file_with({node_entry(node, versioned_id, 4, none(), {}, {pin_entry(out, "out")})}));
+		p          = compile(*newer->snapshot(), f.c->registry(), *store);
+		assert_string_equal(p->disabled()[0].message.c_str(),
+			"missing node type com.example.fake.versioned: saved with type version 4, newer than the installed 3");
+	}
+
 	void test_newer_format_rejected(void**)
 	{
 		fixture f;
@@ -434,6 +478,7 @@ int main()
 		cmocka_unit_test(test_missing_type_round_trip),
 		cmocka_unit_test(test_migrate_called),
 		cmocka_unit_test(test_newer_type_version_kept_missing),
+		cmocka_unit_test(test_missing_node_keeps_cause),
 		cmocka_unit_test(test_newer_format_rejected),
 		cmocka_unit_test(test_malformed_rejected),
 		cmocka_unit_test(test_node_ids_preserved),

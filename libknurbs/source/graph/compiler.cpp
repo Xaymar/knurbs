@@ -202,7 +202,7 @@ namespace knurbs::graph {
 			ref<type> t = rec.missing ? ref<type>() : types.find(rec.type_id);
 			auto*     nt = dynamic_cast<node_type*>(t.get());
 			if (!nt) {
-				ni.reason = "missing node type " + rec.type_id;
+				ni.reason = "missing node type " + rec.type_id + (rec.missing_reason.empty() ? std::string() : ": " + rec.missing_reason);
 				continue;
 			}
 			ni.type = ref<node_type>::retain(nt);

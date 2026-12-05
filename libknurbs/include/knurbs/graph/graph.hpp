@@ -62,6 +62,9 @@ namespace knurbs::graph {
 		std::vector<pin_record>                            pins;
 		std::map<std::string, std::string, std::less<>>    bound_types; // type variable -> type ID, bound ones only
 		bool                                               missing; // the type is not registered
+		// Why a node of a registered type is missing anyway, when it is (its type is older than the one the node was
+		// saved with, or refused its settings); empty otherwise.
+		std::string missing_reason;
 	};
 
 	// Wires reference pins, never positions.
