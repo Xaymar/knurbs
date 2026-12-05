@@ -338,14 +338,16 @@ namespace knurbs::graph {
 			return result;
 		};
 
-		// Formats: along the order, what each node reports is what its consumers are asked about. Disabling a node here
-		// goes through the same fixpoint as above, so the nodes it feeds are skipped when their turn comes.
+		// Formats: what each node reports is what its consumers are asked about. Disabling a node here goes through the
+		// same fixpoint as above, so the nodes it feeds are skipped when their turn comes.
 		std::map<pin_id, ref<format>> output_fmt;
 		std::vector<format_mismatch>  mismatches;
 		std::map<pin_id, pin_id>      producer_pin; // input pin -> the output pin wired to it
 		for (auto& e : edges) {
 			producer_pin.emplace(e.to_pin, e.from_pin);
 		}
+		// What a node that breaks cycles reported in the previous pass: the seed for a cycle through it.
+		std::map<pin_id, ref<format>> seed_fmt;
 		auto disable = [&](std::size_t n, std::string reason) {
 			info[n].reason = std::move(reason);
 			disable_fixpoint();
@@ -353,9 +355,7 @@ namespace knurbs::graph {
 		auto failed = [](const char* what, const std::exception* e) {
 			return std::string(what) + " failed" + (e ? std::string(": ") + e->what() : std::string());
 		};
-		// Consumers of a node that breaks cycles may come before it in the order; they are resolved again afterwards.
-		std::vector<bool> deferred(nodes.size(), false);
-		auto              resolve_node = [&](std::size_t n) {
+		auto resolve_node = [&](std::size_t n) {
 			if (!info[n].reason.empty()) {
 				return;
 			}
@@ -369,11 +369,14 @@ namespace knurbs::graph {
 				if (from == producer_pin.end()) {
 					continue;
 				}
-				auto f = output_fmt.find(from->second);
-				if (f != output_fmt.end() && f->second) {
-					offered.emplace(in.key, f->second);
-				} else if (auto p = owner_of.at(from->second); breaks(p) && info[p].reason.empty()) {
-					deferred[n] = true;
+				ref<format> fmt;
+				if (auto f = output_fmt.find(from->second); f != output_fmt.end()) {
+					fmt = f->second;
+				} else if (auto seed = seed_fmt.find(from->second); seed != seed_fmt.end()) {
+					fmt = seed->second; // only breakers have seeds
+				}
+				if (fmt) {
+					offered.emplace(in.key, std::move(fmt));
 				}
 			}
 
@@ -435,28 +438,92 @@ namespace knurbs::graph {
 				}
 			}
 		};
-		for (auto n : order_of()) {
-			resolve_node(n);
-		}
 
-		// Second pass: the breakers have reported their formats (what their input is offered), so the consumers that
-		// were missing one are resolved again, with every node downstream of them, in order.
-		std::vector<bool> redo = deferred;
-		for (bool changed = true; changed;) {
-			changed = false;
-			for (auto& e : edges) {
-				if (redo[e.from] && !breaks(e.from) && !redo[e.to]) {
-					redo[e.to] = true;
-					changed    = true;
-				}
-			}
+		// One pass resolves every node once its producers have been resolved, the ones that break cycles included (a
+		// consumer of a previous-frame node may come before that node's producers in the order), so no node is asked
+		// with an input whose format is still to come. Only a cycle through a node that breaks it leaves nothing to
+		// resolve: then the first waiting node in the order goes ahead with what the breakers of the cycle reported in
+		// the previous pass (nothing in the first). Every pass starts over, so nothing of a pass with a guessed seed
+		// stays: while seeds were used, passes repeat until the breakers report what they were seeded with (or a pass
+		// per breaker, plus one, was made). run_pass returns whether it used a seed.
+		std::vector<std::string> baseline;
+		for (auto& ni : info) {
+			baseline.push_back(ni.reason);
 		}
-		if (std::ranges::contains(redo, true)) {
-			for (auto n : order_of()) {
-				if (redo[n]) {
+		std::vector<std::vector<std::size_t>> producers_of(nodes.size());
+		for (auto& e : edges) {
+			producers_of[e.to].push_back(e.from);
+		}
+		auto run_pass = [&] {
+			for (std::size_t i = 0; i < info.size(); ++i) {
+				info[i].reason = baseline[i];
+			}
+			output_fmt.clear();
+			mismatches.clear();
+			std::vector<bool>        resolved(nodes.size(), false);
+			std::vector<std::size_t> pending = order_of();
+			bool                     seeded  = false;
+			auto                     ready   = [&](std::size_t n) {
+				return std::ranges::all_of(producers_of[n], [&](std::size_t p) { return resolved[p] || !info[p].reason.empty(); });
+			};
+			while (!pending.empty()) {
+				std::vector<std::size_t> waiting;
+				bool                     progress = false;
+				for (auto n : pending) {
+					if (!info[n].reason.empty()) {
+						continue;
+					}
+					if (!ready(n)) {
+						waiting.push_back(n);
+						continue;
+					}
 					resolve_node(n);
+					resolved[n] = true;
+					progress    = true;
+				}
+				if (!progress && !waiting.empty()) {
+					resolve_node(waiting.front());
+					resolved[waiting.front()] = true;
+					waiting.erase(waiting.begin());
+					seeded = true;
+				}
+				pending = std::move(waiting);
+			}
+			return seeded;
+		};
+		auto breaker_formats = [&] {
+			std::map<pin_id, ref<format>> result;
+			for (std::size_t i = 0; i < nodes.size(); ++i) {
+				if (!breaks(i)) {
+					continue;
+				}
+				for (auto& o : info[i].outputs) {
+					if (auto f = output_fmt.find(o.pin); f != output_fmt.end()) {
+						result.emplace(o.pin, f->second);
+					}
 				}
 			}
+			return result;
+		};
+		auto same_formats = [](const std::map<pin_id, ref<format>>& a, const std::map<pin_id, ref<format>>& b) {
+			return std::ranges::equal(a, b, [](auto& x, auto& y) { return x.first == y.first && x.second->equals(*y.second); });
+		};
+		std::size_t extra_passes = 1;
+		for (std::size_t i = 0; i < nodes.size(); ++i) {
+			extra_passes += breaks(i) ? 1 : 0;
+		}
+		bool seeded = run_pass();
+		for (std::size_t pass = 0; seeded && pass < extra_passes; ++pass) {
+			// A breaker that reports nothing now (it was disabled with its cycle) keeps the seed that led there.
+			auto next = seed_fmt;
+			for (auto& [pin, fmt] : breaker_formats()) {
+				next.insert_or_assign(pin, fmt);
+			}
+			if (same_formats(next, seed_fmt)) {
+				break;
+			}
+			seed_fmt = std::move(next);
+			seeded   = run_pass();
 		}
 
 		auto result      = make<detail::plan_impl>();

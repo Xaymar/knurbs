@@ -486,6 +486,31 @@ static void test_formats_follow_compiled_settings(void**)
 	assert_true(p->mismatches()[0].wanted->describe() == "video-cpu:rgba");
 }
 
+// A consumer of a previous-frame node that is not in a cycle comes before the previous-frame's producer in the plan
+// order. It is resolved once the previous-frame's format is known, never with that input missing: here, it would
+// otherwise report the default rgba, and the hdr-wanting node after it would be disabled for a mismatch that is not
+// there.
+static void test_breaker_consumer_waits_for_breaker_format(void**)
+{
+	fixture f;
+	auto    add  = f.node(add_id);
+	auto    want = f.node(add_id, "wants", "hdr");
+	auto    sink = f.node(sink_id);
+	auto    src  = f.node(source_id, "format", "hdr");
+	auto    settings = knurbs::data::create();
+	settings->set_string("type", "video-cpu");
+	auto prev = f.g->add_node(prev_id, settings);
+	f.g->connect({src, "out"}, {prev, "in"});
+	f.g->connect({prev, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {want, "in"});
+	f.g->connect({want, "out"}, {sink, "in"});
+	auto p = f.compile_now();
+	assert_true(p->disabled().empty());
+	assert_true(p->mismatches().empty());
+	assert_true(p->output_format({add, "out"})->describe() == "video-cpu:hdr");
+	assert_true(p->output_format({want, "out"})->describe() == "video-cpu:hdr");
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -504,6 +529,7 @@ int main()
 		cmocka_unit_test(test_insert_conversions_wire_changed_meanwhile),
 		cmocka_unit_test(test_mismatch_through_previous_frame),
 		cmocka_unit_test(test_formats_through_previous_frame),
+		cmocka_unit_test(test_breaker_consumer_waits_for_breaker_format),
 		cmocka_unit_test(test_formats_follow_compiled_settings),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
