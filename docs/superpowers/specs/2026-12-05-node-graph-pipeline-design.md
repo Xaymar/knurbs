@@ -191,6 +191,20 @@ How the modes combine (my call):
   with other objects in it (meshes, lights) is a later step. The layer list is
   designed as a list of scene objects with a kind, so new kinds can be added
   without changing the node or the file format.
+- **Frustum culling from the start** (users may expect a real 3D scene
+  builder, Xaymar, 2026-12-05). Every scene object has bounds. Objects outside
+  the camera's view aren't drawn, and a culled layer counts as not visible for
+  activity: its source and everything upstream of it don't run that tick, and
+  its audio is gated the same way as for a hidden layer. Culling is per tick and
+  costs no recompile.
+- **The proposed path to a full 3D scene builder** (open for Xaymar): later
+  object kinds are meshes (loaded by a pipeline node, like images), lights,
+  groups with their own transforms (a scene hierarchy), and extra cameras.
+  Materials are shader graphs whose inputs include the surface attributes, so a
+  material uses the same editor, the same requirements and the same cache as a
+  filter. A layer is then simply a quad with a built-in material that shows
+  its source. Occlusion culling, shadows and level of detail are out of scope
+  until there is a real need for them.
 - Within a 3D group, opaque layers are depth-tested. Layers that blend
   (opacity below 1, alpha, a non-normal blend mode) are drawn after them,
   sorted back to front by depth. Transparent layers that intersect each other
@@ -347,6 +361,55 @@ version. Generated code never reaches the user, and neither does any shader
 language, so a shader graph works the same on every platform. My call:
 generate GLSL compute shaders and compile with glslang, which the Vulkan
 backend already uses. The cache lives in the local (non-roaming) data folder.
+
+#### Resources and bindings
+
+A shader graph doesn't know what it will be given. It states **requirements**
+for what has to be bound, and the compiler satisfies them (Xaymar,
+2026-12-05). How that works (my proposal, open for Xaymar):
+
+- **Textures only come in through ports.** A shader graph never loads files
+  or reaches into the core. Every texture it reads is an input port, bound
+  from a `video` wire in the pipeline graph. Loading an image, a LUT or a
+  noise texture is a pipeline node (*image file*, *LUT file*, *generated
+  noise*), whose output is wired in like any other frame. This keeps a shader
+  graph a pure function of its inputs, so it can be cached, shared and run
+  out of process.
+- **Input requirements.** Each texture input declares what it needs: a value
+  type (colour, a single channel, vector data), precision (8-bit is enough or
+  float is needed), whether it needs alpha, a colour space (linear light,
+  which is the default, or "as is" for data such as depth or motion), mip
+  levels, and sampler state (filtering, wrap mode). The compiler binds the
+  incoming frame directly when it already meets them, and otherwise inserts a
+  conversion (format, colour space, mip generation) on that port. Inside the
+  graph, colour samples are always linear, premultiplied floats, whatever the
+  real format is.
+- **Output requirements.** Each output port declares how its size and format
+  are chosen: the same as a named input, a scale of it (for downsampling in a
+  repeat group), a fixed size, or a parameter, plus a format class (colour,
+  HDR colour, data). The compiler picks the real image format and allocates
+  it from the frame pool.
+- **Scratch textures.** A shader graph that needs an intermediate result
+  inside itself (a separable blur's horizontal pass, for example) declares an
+  internal texture with the same size and format rules. The compiler splits
+  the graph into passes at that point. To the outside it stays one node.
+- **What shader nodes can do with a texture:** sample it filtered at any
+  coordinate, load an exact texel, query its size and mip count, gather, and
+  read a mip level. Each output is written once per output pixel. Scattered
+  writes, shared memory and atomics are not in the first version, because they
+  can't be generated safely from a node graph. They would come with a code
+  node (see below).
+- **Parameters** (numbers, colours, vectors, toggles) are a uniform block
+  generated from the graph's parameter list. Later, control wires drive them.
+
+#### Hand-written shader code
+
+Open for Xaymar: should there be a **code node** that holds hand-written
+shader source (with ports and requirements declared the same way), for things
+a graph can't express (shared memory, scattered writes, complex loops)? It
+would run only on the GPU, against the same bindings, so it can't touch
+anything outside them. But a shared template containing one could hang the GPU
+(an endless loop, for example), and it ties templates to one shader language.
 
 The built-in effects (colour correction, crop, blur, bloom, sharpen and so on)
 ship as templates made of shader graphs and repeat groups wherever that is
