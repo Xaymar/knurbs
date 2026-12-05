@@ -53,7 +53,10 @@ namespace knurbs::graph {
 	//
 	// Plan swaps: set_plan() takes effect at tick boundaries. A tick that has started finishes on the plan it started
 	// with; the next tick of any root uses the newest plan. Nodes that stay in the plan keep their instances, and with
-	// them their state.
+	// them their state. Cached results belong to the plan that produced them: a newer plan in which a node, or anything
+	// upstream of it, has another instance, other settings or other wiring does not take them (and runs the node again
+	// for a timestamp already run); unchanged nodes keep theirs. What the executor keeps about a node that left the
+	// plan is forgotten on the destruction queue once no plan that ran it is still in use.
 	//
 	// Format changes: a node that calls process_context::report_format_change() marks the plan it runs in stale. For
 	// each stale plan, options::recompile_needed is called once, on a worker thread, with no executor lock held. The

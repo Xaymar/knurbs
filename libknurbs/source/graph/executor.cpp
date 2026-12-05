@@ -1,6 +1,7 @@
 #include "knurbs/graph/executor.hpp"
 
 #include <algorithm>
+#include <format>
 #include <iterator>
 #include <thread>
 #include <set>
@@ -60,9 +61,22 @@ namespace knurbs::graph {
 			return settings_gen;
 		}
 
+		std::uint64_t node_runtime::result_generation(std::string key)
+		{
+			std::lock_guard guard(lock);
+			if (result_gen == 0 || key != result_key) {
+				result_key = std::move(key);
+				++result_gen;
+			}
+			return result_gen;
+		}
+
 		void node_runtime::make_current(const ref<node_instance>& instance, std::vector<ref<node_instance>>& dropped)
 		{
 			std::lock_guard guard(lock);
+			if (!instance) {
+				result_key.clear(); // the node left: if it comes back, its old results are not served
+			}
 			if (current.get() != instance.get()) {
 				dropped.push_back(std::exchange(current, instance));
 			}
@@ -191,9 +205,9 @@ namespace knurbs::graph {
 				}
 			}
 
-			std::vector<cache_entry>::iterator find_entry(std::vector<cache_entry>& cache, timestamp t)
+			std::vector<cache_entry>::iterator find_entry(std::vector<cache_entry>& cache, timestamp t, std::uint64_t gen)
 			{
-				return std::ranges::find(cache, t, &cache_entry::time);
+				return std::ranges::find_if(cache, [&](const cache_entry& e) { return e.time == t && e.gen == gen; });
 			}
 
 		} // namespace
@@ -300,6 +314,36 @@ namespace knurbs::graph {
 				result->nodes.emplace(rec.id, std::move(n));
 			}
 
+			// Result generations, producers first: a node's results depend on its instance, its settings and its inputs'
+			// producers with their generations. A node that breaks cycles takes captured values, not this tick's, so its
+			// own key ends the walk (and so every cycle).
+			{
+				std::map<node_id, std::uint64_t> gens;
+				std::set<node_id>                visiting;
+				auto                             gen_of = [&](this auto& self, exec_node& n) -> std::uint64_t {
+					if (auto g = gens.find(n.id); g != gens.end()) {
+						return g->second;
+					}
+					if (!visiting.insert(n.id).second) {
+						return 0; // not reached: cycles pass through nodes that break them
+					}
+					std::string key = std::format("{}/{}", static_cast<const void*>(n.instance.get()), n.settings_gen);
+					if (!n.breaks_cycles) {
+						for (auto& in : n.inputs) {
+							auto producer = result->nodes.find(in.node);
+							auto g        = producer != result->nodes.end() ? self(*producer->second) : 0;
+							key += std::format("|{}={}.{}@{}", in.key, in.node.to_string(), in.port, g);
+						}
+					}
+					auto g = n.state->result_generation(std::move(key));
+					gens.emplace(n.id, g);
+					return g;
+				};
+				for (auto& [id, n] : result->nodes) {
+					n->result_gen = gen_of(*n);
+				}
+			}
+
 			// The values of the producers of breakers are captured after every evaluation.
 			for (auto& [id, n] : result->nodes) {
 				if (!n->breaks_cycles) {
@@ -389,9 +433,11 @@ namespace knurbs::graph {
 			// Runs on the destruction queue. Ticks that started on `old` may still run its instances: deactivate()
 			// waits for their processes, and the instances go with `old`, which is deleted on the queue too.
 			struct job {
-				ref<log::logger>     logger;
-				ref<prepared_plan>   plan;
-				std::vector<retiree> list;
+				ref<log::logger>        logger;
+				ref<thread::task_queue> queue;
+				weak<executor>          owner;
+				ref<prepared_plan>      plan;
+				std::vector<retiree>    list;
 
 				void run() noexcept
 				{
@@ -402,11 +448,25 @@ namespace knurbs::graph {
 						}
 					}
 					list.clear();
+					// When this was the last reference, the plan's delete is queued now. The states of nodes that left
+					// are forgotten after it, once nothing holds them.
 					plan = {};
+					auto prune = [owner = std::move(owner)] {
+						if (auto e = owner.lock()) {
+							static_cast<executor_impl&>(*e).prune_states();
+						}
+					};
+					try {
+						queue->post(prune);
+					} catch (...) {
+						prune();
+					}
 				}
 			};
 			auto work    = std::make_shared<job>();
 			work->logger = logger_;
+			work->queue  = destruction_;
+			work->owner  = weak<executor>(ref<executor>::retain(this));
 			for (auto& [id, node] : old->nodes) {
 				auto now = fresh.nodes.find(id);
 				if (!node->instance || (now != fresh.nodes.end() && now->second->instance.get() == node->instance.get())) {
@@ -426,6 +486,23 @@ namespace knurbs::graph {
 				// The queue is stopped (the core has shut down): run it here instead.
 			}
 			work->run();
+		}
+
+		void executor_impl::prune_states()
+		{
+			std::vector<ref<node_runtime>> dropped; // released after the lock: they may hold instances and payloads
+			{
+				std::lock_guard lock(mutex_);
+				for (auto it = states_.begin(); it != states_.end();) {
+					const bool in_plan = current_ && current_->nodes.contains(it->first);
+					if (!in_plan && it->second->use_count() == 1) {
+						dropped.push_back(std::move(it->second));
+						it = states_.erase(it);
+					} else {
+						++it;
+					}
+				}
+			}
 		}
 
 		void executor_impl::tick(node_id root, timestamp t)
@@ -707,16 +784,16 @@ namespace knurbs::graph {
 				garbage          trash(destruction_.get());
 				std::unique_lock lock(mutex_);
 				auto&            cache = n->state->cache;
-				auto             it    = find_entry(cache, t);
+				auto             it    = find_entry(cache, t, n->result_gen);
 				while (it != cache.end() && it->state == entry_state::running) {
 					n->state->done.wait(lock);
-					it = find_entry(cache, t);
+					it = find_entry(cache, t, n->result_gen);
 				}
 				if (it != cache.end() && it->state == entry_state::done) {
 					return it->outputs;
 				}
 				if (it == cache.end()) {
-					it = cache.insert(cache.end(), cache_entry{t, entry_state::pending, {}});
+					it = cache.insert(cache.end(), cache_entry{t, n->result_gen, entry_state::pending, {}});
 				}
 				it->state = entry_state::running;
 				if (n->breaks_cycles) {
@@ -837,9 +914,9 @@ namespace knurbs::graph {
 		void executor_impl::finish(exec_node& n, timestamp t, const value_map& outputs, garbage& trash)
 		{
 			auto& cache = n.state->cache;
-			auto  it    = find_entry(cache, t);
+			auto  it    = find_entry(cache, t, n.result_gen);
 			if (it == cache.end()) {
-				it = cache.insert(cache.end(), cache_entry{t, entry_state::pending, {}});
+				it = cache.insert(cache.end(), cache_entry{t, n.result_gen, entry_state::pending, {}});
 			}
 			it->state   = entry_state::done;
 			it->outputs = outputs;
@@ -885,13 +962,17 @@ namespace knurbs::graph {
 
 		value executor_impl::result(const endpoint& output, timestamp t) const
 		{
+			// The result for the current plan's generation of the node.
 			std::lock_guard lock(mutex_);
-			auto            s = states_.find(output.node);
-			if (s == states_.end()) {
+			if (!current_) {
 				return {};
 			}
-			auto& cache = s->second->cache;
-			auto  it    = std::ranges::find(cache, t, &cache_entry::time);
+			auto n = current_->nodes.find(output.node);
+			if (n == current_->nodes.end()) {
+				return {};
+			}
+			auto& cache = n->second->state->cache;
+			auto  it    = find_entry(cache, t, n->second->result_gen);
 			if (it == cache.end() || it->state != entry_state::done) {
 				return {};
 			}

@@ -31,10 +31,12 @@ namespace knurbs::graph::detail {
 		done,
 	};
 
+	// A result of a node at one time, for one result generation (see exec_node::result_gen).
 	struct cache_entry {
-		timestamp   time  = 0;
-		entry_state state = entry_state::pending;
-		value_map   outputs;
+		timestamp     time  = 0;
+		std::uint64_t gen   = 0;
+		entry_state   state = entry_state::pending;
+		value_map     outputs;
 	};
 
 	// A value an input of a cycle-breaking node had at one time.
@@ -68,6 +70,8 @@ namespace knurbs::graph::detail {
 		std::int64_t       max_ns     = 0;
 		bool               failed     = false;
 		std::string        failure;
+		std::string        result_key; // of the newest prepared plan; cleared when the node leaves the plan
+		std::uint64_t      result_gen = 0;
 		// The settings the node runs under: a plan with other settings (another generation) re-enables a failed node.
 		std::string   settings_json;
 		std::uint64_t settings_gen = 0;
@@ -105,6 +109,9 @@ namespace knurbs::graph::detail {
 		// Called when a plan is prepared: returns the generation of `json`, a new one when the settings changed, which
 		// re-enables a failed node (and so makes it activate() again).
 		std::uint64_t settle(std::string json);
+		// Called when a plan is prepared: returns the result generation for `key` (what the node's results depend on:
+		// its instance, settings and inputs, with their result generations), a new one when `key` changed.
+		std::uint64_t result_generation(std::string key);
 		// Called when a plan becomes the current one: `instance` (empty: the node left the plan) becomes the current
 		// instance. The previous one is moved to `dropped`, to be released without locks held.
 		void make_current(const ref<node_instance>& instance, std::vector<ref<node_instance>>& dropped);
@@ -151,6 +158,9 @@ namespace knurbs::graph::detail {
 		bool                        breaks_cycles = false;
 		bool                        keep_active   = false; // the setting `keep-active`
 		std::uint64_t               settings_gen  = 0;
+		// Results are cached per time and result generation: a plan in which the node, or anything upstream of it, has
+		// another instance, other settings or other wiring does not take the results of an older plan.
+		std::uint64_t               result_gen = 0;
 		ref<log::logger>            logger;
 		std::vector<input_source>   inputs;
 		std::vector<capture_target> captures;
@@ -271,6 +281,8 @@ namespace knurbs::graph::detail {
 		// Hands the instances of `old` that `fresh` does not run to the destruction queue, which deactivates them once
 		// their processes are done and then releases them (with `old`).
 		void retire(ref<prepared_plan> old, const prepared_plan& fresh);
+		// Under no lock: forgets the state of the nodes that are not in the current plan and that nothing else holds.
+		void prune_states();
 		// A plan became stale: recompile_needed is called once for it on a worker, without executor locks.
 		void request_recompile();
 		// On a worker: calls recompile_needed for every stale plan reported so far.

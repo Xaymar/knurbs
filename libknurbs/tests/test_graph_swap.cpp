@@ -410,6 +410,60 @@ static void test_retire_does_not_wait_for_new_instance(void**)
 	assert_int_equal(old->stats->deactivate.load(), 0);
 }
 
+// A result cached under one plan is not served to a plan with other settings for that node or upstream of it; nodes
+// whose settings and inputs did not change keep theirs.
+static void test_cached_result_follows_settings(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    add = f.node(add_id, fixture::with_int("add", 1));
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+
+	f.g->set_settings(add, fixture::with_int("add", 5));
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	auto rec = f.recorded();
+	assert_int_equal(rec.size(), 2);
+	assert_int_equal(rec[0].second, 1 + 1);
+	assert_int_equal(rec[1].second, 1 + 5);
+	assert_int_equal(f.type<fake_source>(source_id).stats->process.load(), 1);
+	auto* v = dynamic_cast<fake_payload*>(f.exec->result({add, "out"}, at(0)).payload.get());
+	assert_non_null(v);
+	assert_int_equal(v->value, 1 + 5);
+}
+
+// The executor forgets the state of a node that left the plan once nothing uses it any more.
+static void test_node_state_pruned(void**)
+{
+	fixture f;
+	auto    src  = f.node(source_id);
+	auto    snk  = f.sink();
+	auto    gone = f.node(tracked_id);
+	auto    snk2 = f.sink();
+	f.g->connect({src, "out"}, {snk, "in"});
+	f.g->connect({gone, "out"}, {snk2, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	f.exec->tick(snk2, at(0));
+	auto known = [&](node_id n) {
+		auto list = f.exec->timings();
+		return std::ranges::any_of(list, [&](const executor::node_timing& t) { return t.node == n; });
+	};
+	assert_true(known(gone));
+
+	f.g->remove_node(snk2);
+	f.g->remove_node(gone);
+	f.compile_now();
+	f.exec->tick(snk, at(1));
+	assert_true(f.settle([&] { return !known(gone) && !known(snk2); }));
+	assert_true(known(src));
+	assert_true(known(snk));
+}
+
 // One thread ticks while another edits and swaps: every value is the source's count plus one of the settings.
 static void test_swap_stress(void**)
 {
@@ -587,6 +641,8 @@ int main()
 		cmocka_unit_test(test_removed_node_released_off_tick),
 		cmocka_unit_test(test_set_plan_does_not_block),
 		cmocka_unit_test(test_retire_does_not_wait_for_new_instance),
+		cmocka_unit_test(test_cached_result_follows_settings),
+		cmocka_unit_test(test_node_state_pruned),
 		cmocka_unit_test(test_swap_stress),
 		cmocka_unit_test(test_format_change_requests_recompile),
 		cmocka_unit_test(test_recompile_needed_throw_caught),
