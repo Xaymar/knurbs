@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 #include "knurbs/graph/graph.hpp"
 #include "knurbs/graph/node.hpp"
@@ -14,34 +15,44 @@
 namespace knurbs::graph::detail {
 
 	// One node instance, as the store, the plans and the executor share it, with the lifecycle of that instance. Calls
-	// into the instance are ordered: activate, (process)*, deactivate, activate, ...; an activate or deactivate in
-	// flight excludes every other call, and a deactivate waits for the calls in flight. Each instance has a lifecycle of
-	// its own: one that replaced another instance of its node activates and runs without waiting for the old one to be
-	// deactivated, so the two may overlap briefly.
+	// into the instance are ordered: activate, (process)*, deactivate, activate, ...; an activate, update or deactivate
+	// in flight excludes every other call, and waits for the calls in flight (process, active_inputs). Each instance has
+	// a lifecycle of its own: one that replaced another instance of its node activates and runs without waiting for the
+	// old one to be deactivated, so the two may overlap briefly.
+	//
+	// Settings belong to plans: the instance is update()d, as a step of its lifecycle, the first time a call comes from
+	// a plan newer (a higher sequence number) than the one whose settings it has, if that plan's settings differ. A call
+	// from an older plan runs with the settings the instance has.
 	//
 	// Deleted on the destruction queue, whichever thread lets go of it last (a plan the frontend kept, for example):
 	// an instance that is still activated then gets deactivate() there, and is released there.
 	class instance_holder final : public thread::deferred_object {
 		public:
-		// What a thread that wants to call process() is told to do next.
+		// What a thread that wants to call into the instance is told to do next.
 		enum class step : std::uint8_t {
 			skip,     // do not call it (a retired instance that is not activated)
 			run,      // call it now, then end()
 			activate, // call activate(), then finish_transition(ok)
+			update,   // call update() with the plan's settings, then finish_update()
 		};
 
-		// `queue` (the core's destruction queue) is where a retired instance is deactivated.
-		instance_holder(node_id node, ref<node_instance> instance, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept;
+		// `settings_json` are the settings `instance` was created with. `queue` (the core's destruction queue) is where a
+		// retired instance is deactivated.
+		instance_holder(node_id node, ref<node_instance> instance, std::string settings_json, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept;
 		~instance_holder() override;
 
 		const node_id            node;
 		const ref<node_instance> instance;
 
-		// Waits while a transition is in flight, then decides.
-		step begin();
+		// For a call from the plan with the sequence number `seq`, whose settings for the node are `json`: process() when
+		// `process` (which needs the instance activated), else active_inputs() (which does not). Waits while a transition
+		// is in flight, and an update while calls are in flight, then decides.
+		step begin(std::uint64_t seq, const std::string& json, bool process);
 		void end() noexcept;
 		// Ends the activate (`ok`: it returned) or deactivate transition begun by begin() or claim_idle().
 		void finish_transition(bool ok) noexcept;
+		// Ends the update begun by begin(), whether update() returned or threw (the node is disabled then).
+		void finish_update() noexcept;
 		// Claims deactivate() of an activated instance that is not retired and has no call in flight.
 		bool claim_idle() noexcept;
 		// Forgets an activation without a deactivate() (of a node that threw: it activates again once re-enabled).
@@ -63,13 +74,20 @@ namespace knurbs::graph::detail {
 			activating,
 			active,
 			deactivating,
+			updating,
 		};
 		mutable std::mutex      lock_;
 		std::condition_variable changed_;
-		life_state              life_           = life_state::inactive;
-		std::uint32_t           in_flight_      = 0;
-		bool                    retired_        = false;
-		bool                    retire_pending_ = false; // a retire task is queued
+		life_state              life_            = life_state::inactive;
+		life_state              resume_          = life_state::inactive; // what an update returns to
+		std::uint32_t           in_flight_       = 0;
+		std::uint32_t           updates_waiting_ = 0; // for the calls in flight to end; no call starts meanwhile
+		bool                    retired_         = false;
+		bool                    retire_pending_  = false; // a retire task is queued
+		std::uint64_t           applied_seq_     = 0;     // the plan whose settings the instance has (0: create())
+		std::string             applied_json_;
+		std::uint64_t           pending_seq_ = 0; // of the update in flight
+		std::string             pending_json_;
 
 		// Under lock_: true when a retire task is due now (and marks it queued).
 		bool retire_due() noexcept;

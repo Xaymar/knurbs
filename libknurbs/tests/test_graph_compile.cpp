@@ -204,16 +204,14 @@ static void test_instances_survive_recompile(void**)
 	assert_true(store->find(add).get() == first.get());
 	assert_int_equal(add_type->stats->update, updates);
 
-	// Changed settings: same instance, update() exactly once.
+	// Changed settings: same instance, and compiling does not update() it (a plan may still be running it; the
+	// executor applies the settings when a plan with them reaches the node).
 	g->set_settings(add, add_settings(7));
-	compile(*g->snapshot(), c->registry(), *store);
+	auto p = compile(*g->snapshot(), c->registry(), *store);
+	assert_true(p->disabled().empty());
 	assert_true(store->find(add).get() == first.get());
-	assert_int_equal(add_type->stats->update, updates + 1);
-	assert_int_equal(added_by(first), 7);
-
-	// Recompiling the same settings: no further update().
-	compile(*g->snapshot(), c->registry(), *store);
-	assert_int_equal(add_type->stats->update, updates + 1);
+	assert_int_equal(add_type->stats->update, updates);
+	assert_int_equal(added_by(first), 1);
 }
 
 static void test_type_change_recreates_instance(void**)

@@ -170,6 +170,72 @@ namespace {
 		}
 	};
 
+	// in -> out (in + the setting `add`). Counts update() and process() calls that overlap; its setting is a plain member,
+	// so an overlap is a data race too.
+	constexpr const char* overlap_id = "com.example.overlap";
+	struct overlap_seen {
+		std::atomic<int> in_update{0};
+		std::atomic<int> in_process{0};
+		std::atomic<int> overlaps{0};
+		std::atomic<int> updates{0};
+	};
+	class overlap final : public fakes_detail::fake_type {
+		class instance final : public node_instance {
+			std::shared_ptr<overlap_seen> seen_;
+			std::int64_t                  add_ = 0;
+
+			public:
+			explicit instance(std::shared_ptr<overlap_seen> s) : seen_(std::move(s)) {}
+			void update(const data& settings) override
+			{
+				++seen_->in_update;
+				if (seen_->in_process.load() > 0) {
+					++seen_->overlaps;
+				}
+				add_ = fakes_detail::int_or(settings, "add", 0);
+				std::this_thread::sleep_for(std::chrono::microseconds(100));
+				if (seen_->in_process.load() > 0) {
+					++seen_->overlaps;
+				}
+				--seen_->in_update;
+				++seen_->updates;
+			}
+			format_map output_formats(const format_map&, const data&) override
+			{
+				return {{"out", knurbs::make<fake_format>("video-cpu", "rgba")}};
+			}
+			value_map process(process_context& ctx) override
+			{
+				++seen_->in_process;
+				if (seen_->in_update.load() > 0) {
+					++seen_->overlaps;
+				}
+				int v = fakes_detail::payload_of(ctx.inputs(), "in") + static_cast<int>(add_);
+				std::this_thread::sleep_for(std::chrono::microseconds(100));
+				if (seen_->in_update.load() > 0) {
+					++seen_->overlaps;
+				}
+				--seen_->in_process;
+				return {{"out", value{knurbs::make<fake_payload>(v), knurbs::make<fake_format>("video-cpu", "rgba")}}};
+			}
+		};
+
+		public:
+		std::shared_ptr<overlap_seen> seen = std::make_shared<overlap_seen>();
+
+		overlap() : fake_type(overlap_id, fakes_detail::pipeline_id) {}
+		port_set ports(const data&) const override
+		{
+			return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+		}
+		ref<node_instance> create(const data& settings) const override
+		{
+			auto inst = knurbs::make<instance>(seen);
+			inst->update(settings);
+			return inst;
+		}
+	};
+
 	timestamp at(std::int64_t k)
 	{
 		return tick_time(rate{60, 1}, k);
@@ -261,17 +327,18 @@ namespace {
 
 } // namespace
 
-// A tick that started finishes on the plan it started with; the next tick uses the new plan.
+// A tick that started finishes on the plan it started with, with that plan's settings, also for the nodes it reaches
+// after the swap; the next tick uses the new plan and its settings.
 static void test_swap_at_tick_boundary(void**)
 {
 	fixture f;
 	auto    src = f.node(source_id);
-	auto    add = f.node(add_id, fixture::with_int("add", 10));
 	auto    w   = f.node(wait_id);
+	auto    add = f.node(add_id, fixture::with_int("add", 10));
 	auto    snk = f.sink();
-	f.g->connect({src, "out"}, {add, "in"});
-	f.g->connect({add, "out"}, {w, "in"});
-	f.g->connect({w, "out"}, {snk, "in"});
+	f.g->connect({src, "out"}, {w, "in"});
+	f.g->connect({w, "out"}, {add, "in"});
+	f.g->connect({add, "out"}, {snk, "in"});
 	f.compile_now();
 
 	std::thread blocked([&] { f.exec->tick(snk, at(0)); });
@@ -296,6 +363,36 @@ static void test_swap_at_tick_boundary(void**)
 	assert_int_equal(rec[0].second, 1 + 10);
 	assert_int_equal(rec[1].first, at(1));
 	assert_int_equal(rec[1].second, 2 + 20);
+}
+
+// update() and process() of one instance never overlap, however settings change while ticks run.
+static void test_update_excludes_process(void**)
+{
+	fixture f;
+	f.c->registry().add(knurbs::make<overlap>());
+	auto src = f.node(source_id);
+	auto o   = f.node(overlap_id, fixture::with_int("add", 1));
+	auto snk = f.sink();
+	f.g->connect({src, "out"}, {o, "in"});
+	f.g->connect({o, "out"}, {snk, "in"});
+	f.compile_now();
+
+	auto&             probe = *f.type<overlap>(overlap_id).seen;
+	std::atomic<bool> done{false};
+	std::thread       ticker([&] {
+		for (int k = 0; !done; ++k) {
+			f.exec->tick(snk, at(k));
+		}
+	});
+	for (int i = 0; i < 200; ++i) {
+		f.g->set_settings(o, fixture::with_int("add", 1 + i % 5));
+		f.compile_now();
+		std::this_thread::sleep_for(std::chrono::microseconds(200));
+	}
+	done = true;
+	ticker.join();
+	assert_int_equal(probe.overlaps.load(), 0);
+	assert_true(probe.updates.load() > 0);
 }
 
 // A node that stays in the plan keeps its instance and state across swaps.
@@ -635,11 +732,21 @@ static void test_concurrent_set_plan(void**)
 	assert_true(!rec.empty());
 	int bad = 0;
 	for (std::size_t k = 0; k < rec.size(); ++k) {
-		if (rec[k].second != static_cast<int>(k) + 1 + 2) {
+		int added = rec[k].second - (static_cast<int>(k) + 1);
+		if (added != 1 && added != 2) {
 			++bad;
 		}
 	}
 	assert_int_equal(bad, 0);
+
+	// Each plan's ticks run with that plan's settings, whichever plan was compiled last.
+	auto next = static_cast<int>(rec.size());
+	for (auto [p, added] : {std::pair{p1, 1}, std::pair{p2, 2}, std::pair{p1, 1}}) {
+		f.exec->set_plan(p);
+		f.exec->tick(snk, at(next));
+		++next;
+		assert_int_equal(f.recorded().back().second, next + added);
+	}
 }
 
 // The last reference to the executor may go away on one of its own workers (here in recompile_needed).
@@ -868,6 +975,7 @@ int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_swap_at_tick_boundary),
+		cmocka_unit_test(test_update_excludes_process),
 		cmocka_unit_test(test_state_carried_over),
 		cmocka_unit_test(test_removed_node_released_off_tick),
 		cmocka_unit_test(test_set_plan_does_not_block),

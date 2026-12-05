@@ -53,6 +53,13 @@ namespace knurbs::graph {
 	// finishing the processes of ticks that started before it, the new one starting). A tick never waits for the
 	// destruction queue.
 	//
+	// Settings belong to plans: compiling never touches a running instance. The first call (process or active_inputs)
+	// that a plan newer than the one whose settings an instance has makes into it is preceded by update() with that
+	// plan's settings, if they differ, as a step of the instance's lifecycle: no other call into the instance is in
+	// flight while update() runs, and none starts before it returned. So a tick runs every node with the settings of
+	// its plan, with one exception: a tick of an older plan that reaches an instance a newer plan's tick has already
+	// update()d runs it with those newer settings (its result is still cached for the older plan only).
+	//
 	// Plan swaps: set_plan() takes effect at tick boundaries. A tick that has started finishes on the plan it started
 	// with; the next tick of any root uses the newest plan. Nodes that stay in the plan keep their instances, and with
 	// them their state. Cached results belong to the plan that produced them: a newer plan in which a node, or anything
@@ -65,7 +72,7 @@ namespace knurbs::graph {
 	// caller recompiles and calls set_plan(); until then the plan keeps running.
 	//
 	// Plugin code is never called with an executor lock held, and every call into a node is guarded: a node whose
-	// process, activate or active_inputs throws is disabled (logged once at level::error as
+	// update, process, activate or active_inputs throws is disabled (logged once at level::error as
 	// "graph: node <id> (<type id>) disabled: <what>", listed by disabled()), and its outputs give the fallback value.
 	// So is one whose deactivate() throws when the node idled; a throw from deactivate() of a retired instance is only
 	// logged at level::warning, since the node now belongs to the instance that replaced it.
@@ -131,9 +138,9 @@ namespace knurbs::graph {
 		std::vector<node_timing> timings() const;
 
 		// The nodes that do not run, with the reason: those the plan disabled (plan::disabled(), including a throw from
-		// update() or output_formats() while compiling) and those that threw while running (process, activate,
-		// active_inputs, deactivate). A node that threw is re-enabled by a plan in which its settings differ from the
-		// plan it failed under.
+		// create(), wanted_format() or output_formats() while compiling) and those that threw while running (update,
+		// process, activate, active_inputs, deactivate). A node that threw is re-enabled by a plan in which its settings
+		// differ from the plan it failed under.
 		std::vector<diagnostic> disabled() const;
 	};
 

@@ -6,8 +6,8 @@
 
 namespace knurbs::graph::detail {
 
-	instance_holder::instance_holder(node_id n, ref<node_instance> i, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept
-		: deferred_object(queue), node(n), instance(std::move(i)), retire_queue_(std::move(queue)), logger_(std::move(logger))
+	instance_holder::instance_holder(node_id n, ref<node_instance> i, std::string settings_json, ref<thread::task_queue> queue, ref<log::logger> logger) noexcept
+		: deferred_object(queue), node(n), instance(std::move(i)), retire_queue_(std::move(queue)), logger_(std::move(logger)), applied_json_(std::move(settings_json))
 	{}
 
 	instance_holder::~instance_holder()
@@ -19,25 +19,48 @@ namespace knurbs::graph::detail {
 		}
 	}
 
-	instance_holder::step instance_holder::begin()
+	instance_holder::step instance_holder::begin(std::uint64_t seq, const std::string& json, bool process)
 	{
 		std::unique_lock guard(lock_);
 		for (;;) {
-			switch (life_) {
-			case life_state::activating:
-			case life_state::deactivating:
-				changed_.wait(guard);
+			if (life_ != life_state::inactive && life_ != life_state::active) {
+				changed_.wait(guard); // a transition is in flight
 				continue;
-			case life_state::active:
+			}
+			if (seq > applied_seq_) {
+				if (json == applied_json_) {
+					applied_seq_ = seq; // a newer plan with the same settings
+					continue;
+				}
+				if (in_flight_ > 0) {
+					++updates_waiting_;
+					changed_.wait(guard);
+					--updates_waiting_;
+					continue;
+				}
+				resume_       = life_;
+				life_         = life_state::updating;
+				pending_seq_  = seq;
+				pending_json_ = json;
+				return step::update;
+			}
+			if (updates_waiting_ > 0) {
+				changed_.wait(guard); // the update goes first
+				continue;
+			}
+			if (life_ == life_state::active || !process) {
 				++in_flight_;
 				return step::run;
-			case life_state::inactive:
-				if (retired_) {
-					return step::skip; // it is not activated again
-				}
-				life_ = life_state::activating;
-				return step::activate;
 			}
+			if (retired_) {
+				return step::skip; // it is not activated again
+			}
+			if (in_flight_ > 0) {
+				changed_.wait(guard); // active_inputs() of the inactive instance
+				continue;
+			}
+			life_ = life_state::activating;
+			return step::activate;
 		}
 	}
 
@@ -69,6 +92,23 @@ namespace knurbs::graph::detail {
 		}
 	}
 
+	void instance_holder::finish_update() noexcept
+	{
+		bool due = false;
+		{
+			std::lock_guard guard(lock_);
+			life_         = resume_;
+			applied_seq_  = pending_seq_;
+			applied_json_ = std::move(pending_json_);
+			pending_json_.clear();
+			due = retire_due();
+			changed_.notify_all();
+		}
+		if (due) {
+			retire();
+		}
+	}
+
 	bool instance_holder::claim_idle() noexcept
 	{
 		std::lock_guard guard(lock_);
@@ -84,6 +124,8 @@ namespace knurbs::graph::detail {
 		std::lock_guard guard(lock_);
 		if (life_ == life_state::active) {
 			life_ = life_state::inactive;
+		} else if (life_ == life_state::updating && resume_ == life_state::active) {
+			resume_ = life_state::inactive;
 		}
 	}
 

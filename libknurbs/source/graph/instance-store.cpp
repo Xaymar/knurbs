@@ -17,38 +17,21 @@ namespace knurbs::graph {
 		ref<instance_holder> instance_store_impl::acquire(node_id node, std::string_view type_id, const ref<node_type>& type, const data& settings,
 			const ref<thread::task_queue>& queue, const ref<log::logger>& logger)
 		{
-			std::string json = settings.to_json();
-
-			ref<instance_holder> existing;
-			bool               changed = false;
 			{
 				std::lock_guard lock(mutex_);
 				auto            it = entries_.find(node);
 				if (it != entries_.end() && it->second.type_id == type_id && it->second.type.get() == type.get()) {
-					existing = it->second.holder;
-					changed  = it->second.settings_json != json;
+					return it->second.holder;
 				}
 			}
 
-			if (existing) {
-				if (changed) {
-					existing->instance->update(settings);
-					std::lock_guard lock(mutex_);
-					auto            it = entries_.find(node);
-					if (it != entries_.end() && it->second.holder.get() == existing.get()) {
-						it->second.settings_json = std::move(json);
-					}
-				}
-				return existing;
-			}
-
-			auto  created = make<instance_holder>(node, type->create(settings), queue, logger);
+			auto  created = make<instance_holder>(node, type->create(settings), settings.to_json(), queue, logger);
 			entry replaced;
 			{
 				std::lock_guard lock(mutex_);
 				auto&           slot = entries_[node];
-				replaced             = std::move(slot); // destroyed after the lock is released
-				slot                 = entry{std::string(type_id), type, std::move(json), created};
+				replaced             = std::move(slot); // released after the lock
+				slot                 = entry{std::string(type_id), type, created};
 			}
 			return created;
 		}

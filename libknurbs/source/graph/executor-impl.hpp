@@ -131,6 +131,8 @@ namespace knurbs::graph::detail {
 		ref<node_runtime>           state;
 		bool                        breaks_cycles = false;
 		bool                        keep_active   = false; // the setting `keep-active`
+		ref<data>                   settings;              // as in the plan: what the instance is update()d with
+		std::string                 settings_json;
 		std::uint64_t               settings_gen  = 0;
 		// Results are cached per time and result generation: a plan in which the node, or anything upstream of it, has
 		// another instance, other settings or other wiring does not take the results of an older plan.
@@ -165,6 +167,7 @@ namespace knurbs::graph::detail {
 		explicit prepared_plan(ref<thread::task_queue> queue) noexcept : deferred_object(std::move(queue)) {}
 
 		ref<plan>                         source;
+		std::uint64_t                     seq = 0; // set_plan order: a higher one is a newer plan
 		std::map<node_id, ref<exec_node>> nodes;
 		std::map<node_id, root_run>       roots;
 		// The slowest root's period plus the 1 ns that rounding of tick times can add: a node that no root used for
@@ -211,7 +214,8 @@ namespace knurbs::graph::detail {
 		std::map<node_id, ref<node_runtime>> states_;
 
 		// Serialises set_plan: the last swap wins for the plan and for every node's current instance.
-		std::mutex plan_lock_;
+		std::mutex    plan_lock_;
+		std::uint64_t plan_seq_ = 0; // of the last prepared plan; guarded by plan_lock_
 
 		// The worker pool. pool_lock_ guards queue_, tasks_, stopping_ and the recompile counters only.
 		std::mutex                           pool_lock_;
@@ -258,6 +262,10 @@ namespace knurbs::graph::detail {
 		// On a worker: calls recompile_needed for every stale plan reported so far.
 		void run_recompiles();
 		value_map          evaluate(prepared_plan& p, const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act);
+		// Takes `n`'s instance through the steps a call from `p` needs first (update() to the settings of `p`, and for a
+		// process activate()), outside any executor lock. True when the caller may call process() (`process`) or
+		// active_inputs(), and has to call holder->end() afterwards; false when the node is skipped.
+		static bool enter_instance(const prepared_plan& p, const ref<exec_node>& n, bool process);
 		// Walks the inputs back from the root (and from every keep-active node of the schedule) and asks each node on
 		// the way which inputs it needs this tick; no executor lock is held.
 		activity_map plan_activity(const prepared_plan& p, const root_run& run, node_id root, timestamp t);

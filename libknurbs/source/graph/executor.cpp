@@ -179,6 +179,7 @@ namespace knurbs::graph {
 			// Deleted on the destruction queue (inline once the core has shut down and the queue is stopped).
 			auto result    = make<prepared_plan>(destruction_);
 			result->source = p;
+			result->seq    = ++plan_seq_; // under plan_lock_
 			for (auto& rec : snap.nodes()) {
 				if (!enabled.contains(rec.id)) {
 					continue;
@@ -204,8 +205,10 @@ namespace knurbs::graph {
 					}
 				}
 				n->logger        = logger_;
+				n->settings      = rec.settings ? rec.settings : data::create();
+				n->settings_json = n->settings->to_json();
 				bool reenabled   = false;
-				n->settings_gen  = n->state->settle(rec.settings ? rec.settings->to_json() : std::string(), reenabled);
+				n->settings_gen  = n->state->settle(n->settings_json, reenabled);
 				if (reenabled && n->holder) {
 					// A node that threw got no deactivate(): its instance activates again.
 					n->holder->forget_activation();
@@ -463,8 +466,12 @@ namespace knurbs::graph {
 					if (n == p.nodes.end() || act.contains(id)) {
 						continue;
 					}
-					node_activity a;
-					auto          wanted = dispatch(n->second, [&](node_instance& i) { return i.active_inputs(info); });
+					node_activity                             a;
+					dispatch_result<std::vector<std::string>> wanted;
+					if (enter_instance(p, n->second, false)) {
+						wanted = dispatch(n->second, [&](node_instance& i) { return i.active_inputs(info); });
+						n->second->holder->end();
+					}
 					if (wanted && !wanted->empty()) {
 						a.all    = false;
 						a.inputs = std::move(*wanted);
@@ -677,6 +684,29 @@ namespace knurbs::graph {
 			}
 		}
 
+		bool executor_impl::enter_instance(const prepared_plan& p, const ref<exec_node>& n, bool process)
+		{
+			while (n->instance && !n->state->is_failed()) {
+				switch (n->holder->begin(p.seq, n->settings_json, process)) {
+				case instance_holder::step::skip:
+					return false;
+				case instance_holder::step::run:
+					return true;
+				case instance_holder::step::activate: {
+					bool ok = dispatch(n, [](node_instance& i) { i.activate(); });
+					n->holder->finish_transition(ok);
+					break;
+				}
+				case instance_holder::step::update:
+					// A throw disables the node, as from any other call (and so ends the loop).
+					dispatch(n, [&](node_instance& i) { i.update(*n->settings); });
+					n->holder->finish_update();
+					break;
+				}
+			}
+			return false;
+		}
+
 		value_map executor_impl::evaluate(prepared_plan& p, const ref<exec_node>& n, timestamp t, const tick_values& local, const activity_map& act)
 		{
 			value_map inputs;
@@ -729,20 +759,11 @@ namespace knurbs::graph {
 					}
 					return nullptr;
 				};
-				// activate() comes before the first process of the instance, and before the first one after a
-				// deactivate(); other threads wait for a transition of the instance in flight, and deactivate() waits for
-				// the processes. Nothing here waits for another instance of the node.
+				// update() to this plan's settings and activate() come first when due; other threads wait for a
+				// transition of the instance in flight, and a transition waits for the calls in flight. Nothing here
+				// waits for another instance of the node.
 				bool format_changed = false;
-				while (n->instance && !n->state->is_failed()) {
-					auto step = n->holder->begin();
-					if (step == instance_holder::step::skip) {
-						break;
-					}
-					if (step == instance_holder::step::activate) {
-						bool ok = dispatch(n, [](node_instance& i) { i.activate(); });
-						n->holder->finish_transition(ok);
-						continue;
-					}
+				if (enter_instance(p, n, true)) {
 					struct running {
 						instance_holder& holder;
 						~running()
@@ -762,7 +783,6 @@ namespace knurbs::graph {
 					if (r) {
 						outputs = std::move(*r);
 					}
-					break;
 				}
 				// The plan stays in use until the caller has recompiled and set a new one; it asks once.
 				if (format_changed && !p.stale.exchange(true)) {

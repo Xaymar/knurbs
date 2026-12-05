@@ -174,8 +174,8 @@ namespace {
 		}
 	};
 
-	// in -> out; throws from update() when the setting `bad-update` is set, and from active_inputs() when `bad-active`
-	// is. Creating it with `bad-update` set throws too.
+	// in -> out; throws from update() when the setting `bad-update` is set, from active_inputs() when `bad-active` is,
+	// and from output_formats() when `bad-formats` is. Creating it with `bad-update` set throws too.
 	class fragile final : public fakes_detail::fake_type {
 		class instance final : public fakes_detail::fake_instance {
 			bool bad_active_ = false;
@@ -192,6 +192,9 @@ namespace {
 			}
 			format_map output_formats(const format_map&, const data& settings) override
 			{
+				if (fakes_detail::bool_or(settings, "bad-formats", false)) {
+					throw std::runtime_error("bad formats");
+				}
 				return {{"out", fmt("video-cpu", settings)}};
 			}
 			std::vector<std::string> active_inputs(const tick_info&) const override
@@ -591,7 +594,7 @@ static void test_failing_active_inputs_disables(void**)
 	}
 }
 
-// A throw from update() or output_formats() shows up as a plan diagnostic; executor::disabled() lists it too.
+// A throw from output_formats() shows up as a plan diagnostic; executor::disabled() lists it too.
 static void test_plan_level_failures_listed(void**)
 {
 	fixture f;
@@ -603,8 +606,8 @@ static void test_plan_level_failures_listed(void**)
 	f.compile_now();
 	assert_true(f.exec->disabled().empty());
 
-	// update() throws on the new settings.
-	f.g->set_settings(fr, fixture::with_bool("bad-update", true));
+	// output_formats() throws for the new settings.
+	f.g->set_settings(fr, fixture::with_bool("bad-formats", true));
 	auto p = f.compile_now(false);
 	assert_true(!p->disabled().empty());
 	// The sink needs the failed node, so the plan has no root to tick.
@@ -620,6 +623,41 @@ static void test_plan_level_failures_listed(void**)
 	f.exec->tick(snk, at(3));
 	assert_true(f.exec->disabled().empty());
 	assert_int_equal(f.runs(fragile_id), 1);
+}
+
+// The executor update()s an instance when a plan with other settings reaches it: a throw there disables the node like a
+// throw from process(), until the settings change again.
+static void test_update_failure_disables(void**)
+{
+	fixture f;
+	auto    src = f.node(source_id);
+	auto    fr  = f.node(fragile_id);
+	auto    snk = f.sink();
+	f.g->connect({src, "out"}, {fr, "in"});
+	f.g->connect({fr, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	assert_int_equal(f.runs(fragile_id), 1);
+
+	f.g->set_settings(fr, fixture::with_bool("bad-update", true));
+	f.compile_now(); // compiling does not call update()
+	f.exec->tick(snk, at(1));
+	f.exec->tick(snk, at(2));
+	assert_int_equal(f.runs(fragile_id), 1);
+	auto errors = f.errors();
+	assert_int_equal(errors.size(), 1);
+	assert_true(errors[0].find("bad update") != std::string::npos);
+	auto list = f.exec->disabled();
+	assert_int_equal(list.size(), 1);
+	assert_true(list[0].node == fr);
+	assert_int_equal(f.recorded().back().second, 0);
+
+	f.g->set_settings(fr, data::create());
+	f.compile_now();
+	f.exec->tick(snk, at(3));
+	assert_true(f.exec->disabled().empty());
+	assert_int_equal(f.runs(fragile_id), 2);
+	assert_int_equal(f.recorded().back().second, 4 + 100);
 }
 
 
@@ -830,6 +868,7 @@ int main()
 		cmocka_unit_test(test_reenable_on_settings_change),
 		cmocka_unit_test(test_failing_active_inputs_disables),
 		cmocka_unit_test(test_plan_level_failures_listed),
+		cmocka_unit_test(test_update_failure_disables),
 		cmocka_unit_test(test_keep_active_result_not_passed),
 		cmocka_unit_test(test_keep_active_non_bool),
 		cmocka_unit_test(test_process_waits_for_activate),
