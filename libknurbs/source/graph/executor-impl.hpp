@@ -69,8 +69,29 @@ namespace knurbs::graph::detail {
 		// The settings the node runs under: a plan with other settings (another generation) re-enables a failed node.
 		std::string   settings_json;
 		std::uint64_t settings_gen = 0;
-		// The instance that got activate() and has not got deactivate() since; empty before the first run.
-		ref<node_instance> activated_for;
+
+		// Lifecycle of the instance, guarded by `lock` and waited on with `life_changed`. Calls into one instance are
+		// ordered: activate, (process)*, deactivate, activate, ...; an activate or deactivate in flight excludes every
+		// other call, and deactivate waits for the processes in flight.
+		enum class life_state : std::uint8_t {
+			inactive,
+			activating,
+			active,
+			deactivating,
+		};
+		// What a thread that wants to process gets told to do.
+		enum class step : std::uint8_t {
+			skip,       // do not process (disabled, no instance, or an instance of a plan that was replaced)
+			run,        // process now; call end_process() afterwards
+			activate,   // call activate() on the instance, then finish_transition(ok)
+			deactivate, // call deactivate() on `old`, then finish_transition(true), then ask again
+		};
+		life_state                      life = life_state::inactive;
+		ref<node_instance>              life_instance; // the instance `life` is about
+		std::uint32_t                   in_flight = 0; // process calls running
+		std::uint32_t                   users     = 0; // ticks that have this node in their activity
+		ref<node_instance>              current;       // the instance of the newest plan; empty once the node left it
+		std::condition_variable         life_changed;
 		// The latest tick time at which some root used the node.
 		timestamp last_active = 0;
 
@@ -81,16 +102,24 @@ namespace knurbs::graph::detail {
 		bool fail(const char* what, std::uint64_t gen) noexcept;
 		bool is_failed() const noexcept;
 		// Called when a plan is prepared: returns the generation of `json`, a new one when the settings changed, which
-		// re-enables a failed node and makes it activate() again. The instance to release outside any lock is moved to
-		// `dropped`.
-		std::uint64_t settle(std::string json, std::vector<ref<node_instance>>& dropped);
-		// Marks the node used at `t`.
-		void touch(timestamp t) noexcept;
-		// Claims the activate() call for `instance`: true when it has not been activated yet.
-		bool claim_activation(const ref<node_instance>& instance, ref<node_instance>& dropped);
-		// Claims the deactivate() call when the node was last used before `limit`: true when it is activated for
-		// `instance` and unused.
-		bool claim_deactivation(const ref<node_instance>& instance, timestamp limit, ref<node_instance>& dropped);
+		// re-enables a failed node (and so makes it activate() again). `instance` becomes the node's current instance.
+		std::uint64_t settle(std::string json, const ref<node_instance>& instance);
+		// The node left the plan: no instance is current any more.
+		void leave_plan();
+		// A tick takes the node into its activity at `t`, and leaves it again.
+		void enter(timestamp t) noexcept;
+		void leave() noexcept;
+		// Decides what a thread that wants to run `instance` does next; waits while another thread is in transition,
+		// or (to replace another activated instance) while its processes run.
+		step begin_process(const ref<node_instance>& instance, ref<node_instance>& old);
+		void end_process() noexcept;
+		// Ends the activate (`ok`: it returned) or deactivate transition begun by begin_process or a claim.
+		void finish_transition(bool ok) noexcept;
+		// Claims deactivate() when the node is activated for `instance`, nobody is running or using it, and it was last
+		// used before `limit`.
+		bool claim_idle(const ref<node_instance>& instance, timestamp limit);
+		// Waits until `instance` can be deactivated and claims it; false when it is not (or no longer) activated.
+		bool claim_retire(const ref<node_instance>& instance);
 	};
 
 	// Where an input's value comes from.

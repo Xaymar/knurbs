@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@ namespace {
 	constexpr const char* probe_a_id = "com.example.probe-a";
 	constexpr const char* probe_b_id = "com.example.probe-b";
 	constexpr const char* fragile_id = "com.example.fragile";
+	constexpr const char* probe_c_id = "com.example.probe-c";
 	constexpr const char* spy_id     = "com.example.spy-switch";
 
 	// The calls a probe saw, in order, as "<name>:<call>".
@@ -59,16 +62,67 @@ namespace {
 		}
 	};
 
+	// Watches the order of the calls into a probe: activate() and deactivate() are slow (so that other threads get
+	// in between) and nothing may overlap them or process(), and process() only runs between the two.
+	struct checker {
+		std::atomic<int>  in_activate{0};
+		std::atomic<int>  in_deactivate{0};
+		std::atomic<int>  in_process{0};
+		std::atomic<bool> active{false};
+		std::atomic<int>  violations{0};
+		int               sleep_ms = 30;
+		std::atomic<int>  process_ms{1};
+
+		void sleep() const
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+		}
+		void activate()
+		{
+			if (in_activate || in_deactivate || in_process || active) {
+				++violations;
+			}
+			++in_activate;
+			sleep();
+			active = true;
+			--in_activate;
+		}
+		void deactivate()
+		{
+			if (in_activate || in_deactivate || in_process || !active) {
+				++violations;
+			}
+			++in_deactivate;
+			sleep();
+			active = false;
+			--in_deactivate;
+		}
+		void process_begin()
+		{
+			if (in_activate || in_deactivate || !active) {
+				++violations;
+			}
+			++in_process;
+		}
+		void process_end()
+		{
+			--in_process;
+		}
+	};
+
 	// A source with its own ID (so that two of them can be counted apart) that records activate, process and
-	// deactivate in `events`; its payload is the number of its runs.
+	// deactivate in `events`; its payload is the number of its runs. With a `checker` it also checks the order.
 	class probe final : public fakes_detail::fake_type {
 		class instance final : public node_instance {
 			std::string                 name_;
 			std::shared_ptr<event_log>  events_;
-			int                         runs_ = 0;
+			std::shared_ptr<checker>    check_;
+			std::atomic<int>            runs_{0};
 
 			public:
-			instance(std::string name, std::shared_ptr<event_log> events) : name_(std::move(name)), events_(std::move(events)) {}
+			instance(std::string name, std::shared_ptr<event_log> events, std::shared_ptr<checker> check)
+				: name_(std::move(name)), events_(std::move(events)), check_(std::move(check))
+			{}
 			format_map output_formats(const format_map&) override
 			{
 				return {{"out", knurbs::make<fake_format>("video-cpu", "rgba")}};
@@ -76,24 +130,39 @@ namespace {
 			void activate() override
 			{
 				events_->add(name_ + ":activate");
+				if (check_) {
+					check_->activate();
+				}
 			}
 			void deactivate() override
 			{
 				events_->add(name_ + ":deactivate");
+				if (check_) {
+					check_->deactivate();
+				}
 			}
 			value_map process(process_context&) override
 			{
+				if (check_) {
+					check_->process_begin();
+				}
 				events_->add(name_ + ":process");
-				return {{"out", value{knurbs::make<fake_payload>(++runs_), knurbs::make<fake_format>("video-cpu", "rgba")}}};
+				int n = ++runs_;
+				if (check_) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(check_->process_ms.load()));
+					check_->process_end();
+				}
+				return {{"out", value{knurbs::make<fake_payload>(n), knurbs::make<fake_format>("video-cpu", "rgba")}}};
 			}
 		};
 
 		std::string                name_;
 		std::shared_ptr<event_log> events_;
+		std::shared_ptr<checker>   check_;
 
 		public:
-		probe(const char* id, std::string name, std::shared_ptr<event_log> events)
-			: fake_type(id, fakes_detail::pipeline_id), name_(std::move(name)), events_(std::move(events))
+		probe(const char* id, std::string name, std::shared_ptr<event_log> events, std::shared_ptr<checker> check = {})
+			: fake_type(id, fakes_detail::pipeline_id), name_(std::move(name)), events_(std::move(events)), check_(std::move(check))
 		{}
 		port_set ports(const data&) const override
 		{
@@ -101,7 +170,7 @@ namespace {
 		}
 		ref<node_instance> create(const data&) const override
 		{
-			return knurbs::make<instance>(name_, events_);
+			return knurbs::make<instance>(name_, events_, check_);
 		}
 	};
 
@@ -202,6 +271,7 @@ namespace {
 		std::vector<std::pair<knurbs::log::level, std::string>> logged;
 		std::mutex                                              log_lock;
 		std::shared_ptr<event_log>                              events = std::make_shared<event_log>();
+		std::shared_ptr<checker>                                check  = std::make_shared<checker>();
 		ref<core>                                               c;
 		ref<graph>                                              g;
 		ref<instance_store>                                     store = instance_store::create();
@@ -218,6 +288,7 @@ namespace {
 			register_fakes(*c);
 			c->registry().add(knurbs::make<probe>(probe_a_id, "a", events));
 			c->registry().add(knurbs::make<probe>(probe_b_id, "b", events));
+			c->registry().add(knurbs::make<probe>(probe_c_id, "c", events, check));
 			c->registry().add(knurbs::make<spy_switch>());
 			c->registry().add(knurbs::make<fragile>());
 			g    = graph::create(c, fakes_detail::pipeline_id);
@@ -289,6 +360,18 @@ namespace {
 			return out;
 		}
 	};
+
+	// The calls recorded with the prefix `prefix`, in order.
+	std::vector<std::string> calls_of(event_log& log, std::string_view prefix)
+	{
+		std::vector<std::string> out;
+		for (auto& e : log.all()) {
+			if (e.starts_with(prefix)) {
+				out.push_back(e);
+			}
+		}
+		return out;
+	}
 
 	timestamp at(std::int64_t k)
 	{
@@ -539,6 +622,7 @@ static void test_plan_level_failures_listed(void**)
 	assert_int_equal(f.runs(fragile_id), 1);
 }
 
+
 // keep-active: the node's result must not reach inputs the consumer did not ask for.
 static void test_keep_active_result_not_passed(void**)
 {
@@ -588,6 +672,148 @@ static void test_keep_active_non_bool(void**)
 	assert_int_equal(std::ranges::count_if(f.logged, [&](auto& l) { return l.first == knurbs::log::level::warning && l.second.find("keep-active") != std::string::npos; }), 1);
 }
 
+// Another thread's process must not start while activate() is still running.
+static void test_process_waits_for_activate(void**)
+{
+	fixture f;
+	auto    c   = f.node(probe_c_id);
+	auto    snk = f.sink();
+	f.g->connect({c, "out"}, {snk, "in"});
+	f.compile_now();
+
+	std::thread first([&] { f.exec->tick(snk, at(0)); });
+	while (f.check->in_activate.load() == 0) {
+		std::this_thread::yield();
+	}
+	f.exec->tick(snk, at(1));
+	first.join();
+	assert_int_equal(f.check->violations.load(), 0);
+	assert_int_equal(f.events->count("c:activate"), 1);
+	assert_int_equal(f.events->count("c:process"), 2);
+}
+
+// Two clock roots over one probe: root 1 (via a switch) does not use it, root 2 does.
+struct two_roots {
+	node_id probe_node, snk1, snk2;
+};
+static two_roots build_two_roots(fixture& f)
+{
+	two_roots r;
+	auto      a  = f.node(probe_a_id);
+	r.probe_node = f.node(probe_c_id);
+	auto sw      = f.node(switch_id, fixture::with_string("pick", "a"));
+	r.snk1       = f.sink();
+	r.snk2       = f.sink();
+	f.g->connect({a, "out"}, {sw, "a"});
+	f.g->connect({r.probe_node, "out"}, {sw, "b"});
+	f.g->connect({sw, "out"}, {r.snk1, "in"});
+	f.g->connect({r.probe_node, "out"}, {r.snk2, "in"});
+	f.compile_now();
+	return r;
+}
+
+// An idle scan from a far-ahead root must not deactivate a node while another root starts using it.
+static void test_deactivate_excludes_activate_and_process(void**)
+{
+	fixture f;
+	auto    r = build_two_roots(f);
+	f.exec->tick(r.snk2, at(0)); // activates the probe
+	assert_int_equal(f.events->count("c:activate"), 1);
+
+	std::thread scanner([&] { f.exec->tick(r.snk1, 10'000'000'000); }); // the probe is long idle at that time
+	while (f.check->in_deactivate.load() == 0) {
+		std::this_thread::yield();
+	}
+	f.exec->tick(r.snk2, at(1)); // uses it while deactivate() runs
+	scanner.join();
+	assert_int_equal(f.check->violations.load(), 0);
+	assert_true((calls_of(*f.events, "c:") == std::vector<std::string>{"c:activate", "c:process", "c:deactivate", "c:activate", "c:process"}));
+}
+
+// A node whose process is still running is not deactivated by another root's idle scan.
+static void test_no_deactivate_during_process(void**)
+{
+	fixture f;
+	auto    r = build_two_roots(f);
+	f.exec->tick(r.snk2, at(0));
+	f.check->process_ms = 100;
+
+	std::thread user([&] { f.exec->tick(r.snk2, at(1)); });
+	while (f.check->in_process.load() == 0) {
+		std::this_thread::yield();
+	}
+	f.exec->tick(r.snk1, 10'000'000'000);
+	user.join();
+	assert_int_equal(f.check->violations.load(), 0);
+}
+
+// Calls into an instance are paired across a settings change, an instance replacement and a node removal.
+static void test_activation_paired(void**)
+{
+	fixture f;
+	auto    a   = f.node(probe_a_id, fixture::with_string("x", "1"));
+	auto    b   = f.node(probe_b_id);
+	auto    sw  = f.node(switch_id, fixture::with_string("pick", "a"));
+	auto    snk = f.sink();
+	f.g->connect({a, "out"}, {sw, "a"});
+	f.g->connect({b, "out"}, {sw, "b"});
+	f.g->connect({sw, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	f.exec->tick(snk, at(1));
+
+	// Changed settings of an activated node: no second activate().
+	f.g->set_settings(a, fixture::with_string("x", "2"));
+	f.compile_now();
+	f.exec->tick(snk, at(2));
+	assert_true((f.events->all() == std::vector<std::string>{"a:activate", "a:process", "a:process", "a:process"}));
+
+	assert_true((calls_of(*f.events, "a:") == std::vector<std::string>{"a:activate", "a:process", "a:process", "a:process"}));
+}
+
+// A node that leaves the plan while activated gets deactivate() on its instance.
+static void test_removed_node_deactivated(void**)
+{
+	fixture f;
+	auto    a    = f.node(probe_a_id);
+	auto    b    = f.node(probe_b_id);
+	auto    snk1 = f.sink();
+	auto    snk2 = f.sink();
+	f.g->connect({a, "out"}, {snk1, "in"});
+	f.g->connect({b, "out"}, {snk2, "in"});
+	f.compile_now();
+	f.exec->tick(snk1, at(0));
+	f.exec->tick(snk2, at(0));
+
+	f.g->remove_node(snk1);
+	f.g->remove_node(a);
+	f.compile_now();
+	assert_true((calls_of(*f.events, "a:") == std::vector<std::string>{"a:activate", "a:process", "a:deactivate"}));
+	f.exec->tick(snk2, at(1));
+	assert_true((calls_of(*f.events, "b:") == std::vector<std::string>{"b:activate", "b:process", "b:process"}));
+	assert_int_equal(f.events->count("a:deactivate"), 1);
+}
+
+// A replaced instance gets deactivate(); the new instance gets activate() before its first process.
+static void test_replaced_instance_deactivated(void**)
+{
+	fixture f;
+	constexpr const char* id = "com.example.probe-r";
+	f.c->registry().add(knurbs::make<probe>(id, "r", f.events), "m1");
+	auto r   = f.node(id);
+	auto snk = f.sink();
+	f.g->connect({r, "out"}, {snk, "in"});
+	f.compile_now();
+	f.exec->tick(snk, at(0));
+	f.exec->tick(snk, at(1));
+
+	f.c->registry().remove_module("m1");
+	f.c->registry().add(knurbs::make<probe>(id, "s", f.events), "m2");
+	f.compile_now();
+	f.exec->tick(snk, at(2));
+	assert_true((f.events->all() == std::vector<std::string>{"r:activate", "r:process", "r:process", "r:deactivate", "s:activate", "s:process"}));
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -601,6 +827,12 @@ int main()
 		cmocka_unit_test(test_plan_level_failures_listed),
 		cmocka_unit_test(test_keep_active_result_not_passed),
 		cmocka_unit_test(test_keep_active_non_bool),
+		cmocka_unit_test(test_process_waits_for_activate),
+		cmocka_unit_test(test_deactivate_excludes_activate_and_process),
+		cmocka_unit_test(test_no_deactivate_during_process),
+		cmocka_unit_test(test_activation_paired),
+		cmocka_unit_test(test_replaced_instance_deactivated),
+		cmocka_unit_test(test_removed_node_deactivated),
 	};
 	return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
