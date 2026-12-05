@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -10,6 +11,12 @@
 
 namespace knurbs::graph::detail {
 
+	struct root_schedule {
+		std::vector<node_id>              nodes;
+		std::size_t                       deferred = 0;
+		std::vector<std::vector<node_id>> groups;
+	};
+
 	class plan_impl final : public plan {
 		public:
 		std::uint64_t         revision = 0;
@@ -19,6 +26,8 @@ namespace knurbs::graph::detail {
 		std::map<std::pair<node_id, std::string>, ref<format>> formats;
 		std::vector<wire_info>       wire_list;
 		std::vector<format_mismatch> mismatch_list;
+		std::vector<root_info>       root_list;
+		std::map<node_id, root_schedule> schedules;
 	};
 
 } // namespace knurbs::graph::detail

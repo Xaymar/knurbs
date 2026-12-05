@@ -37,6 +37,7 @@ namespace knurbs::graph {
 			std::vector<input_info>  inputs;
 			std::vector<output_info> outputs;
 			std::string             reason; // non-empty once the node is disabled
+			rate                    clock{0, 1}; // of a clock root
 		};
 
 		struct edge {
@@ -198,6 +199,13 @@ namespace knurbs::graph {
 			ni.type = ref<node_type>::retain(nt);
 			try {
 				ni.flags = nt->flags();
+				if ((ni.flags & node_flags::clock_root) == node_flags::clock_root) {
+					auto r = nt->clock_rate(*rec.settings);
+					if (!r || r->num <= 0 || r->den <= 0 || r->num > r->den * 1'000'000'000) {
+						throw error::invalid_argument("clock root without a valid rate");
+					}
+					ni.clock = *r;
+				}
 				auto ports = nt->ports(*rec.settings);
 				for (auto& p : rec.pins) {
 					const port_decl* d = find_port(ports, p.key, p.output);
@@ -464,6 +472,123 @@ namespace knurbs::graph {
 		for (auto n : order_of()) {
 			result->order.push_back(nodes[n].id);
 		}
+		// Clock roots and their schedules.
+		{
+			const std::size_t n = nodes.size();
+			auto              enabled = [&](std::size_t i) { return info[i].reason.empty(); };
+			std::vector<std::vector<std::size_t>> producers_of(n); // enabled producers of each enabled node
+			for (auto& e : edges) {
+				if (enabled(e.from) && enabled(e.to)) {
+					producers_of[e.to].push_back(e.from);
+				}
+			}
+			auto by_id = [&](std::size_t a, std::size_t b) { return nodes[a].id < nodes[b].id; };
+
+			std::vector<std::size_t> roots;
+			for (std::size_t i = 0; i < n; ++i) {
+				if (enabled(i) && (info[i].flags & node_flags::clock_root) == node_flags::clock_root) {
+					roots.push_back(i);
+				}
+			}
+			std::ranges::sort(roots, by_id);
+
+			std::vector<std::size_t> rank(n, 0); // position in the plan order
+			std::vector<std::size_t> topo;
+			for (auto& id : result->order) {
+				rank[index_of.at(id)] = topo.size();
+				topo.push_back(index_of.at(id));
+			}
+
+			for (auto root : roots) {
+				result->root_list.push_back({nodes[root].id, info[root].clock});
+
+				// Main section: everything the root needs this tick; the inputs of a breaker are not needed.
+				std::vector<bool>        in_main(n, false);
+				std::vector<std::size_t> work{root};
+				in_main[root] = true;
+				while (!work.empty()) {
+					auto v = work.back();
+					work.pop_back();
+					if (breaks(v)) {
+						continue;
+					}
+					for (auto p : producers_of[v]) {
+						if (!in_main[p]) {
+							in_main[p] = true;
+							work.push_back(p);
+						}
+					}
+				}
+				// Deferred section: what the inputs of the breakers of the main section need.
+				std::vector<bool> in_deferred(n, false);
+				for (std::size_t b = 0; b < n; ++b) {
+					if (in_main[b] && breaks(b)) {
+						for (auto p : producers_of[b]) {
+							if (!in_main[p] && !in_deferred[p]) {
+								in_deferred[p] = true;
+								work.push_back(p);
+							}
+						}
+					}
+				}
+				while (!work.empty()) {
+					auto v = work.back();
+					work.pop_back();
+					for (auto p : producers_of[v]) {
+						if (!in_main[p] && !in_deferred[p]) {
+							in_deferred[p] = true;
+							work.push_back(p);
+						}
+					}
+				}
+
+				detail::root_schedule sched;
+				for (auto v : topo) {
+					if (in_main[v]) {
+						sched.nodes.push_back(nodes[v].id);
+					}
+				}
+				sched.deferred = sched.nodes.size();
+				for (auto v : topo) {
+					if (in_deferred[v]) {
+						sched.nodes.push_back(nodes[v].id);
+					}
+				}
+
+				// Levels, per section: one past the deepest producer of the same section. What a breaker produces
+				// comes from the previous tick, so the edges out of breakers don't count (as in the order).
+				std::vector<std::size_t>              level(n, 0);
+				std::vector<std::vector<std::size_t>> main_levels;
+				std::vector<std::vector<std::size_t>> deferred_levels;
+				for (auto v : topo) {
+					if (!in_main[v] && !in_deferred[v]) {
+						continue;
+					}
+					for (auto p : producers_of[v]) {
+						if (breaks(p) || in_main[p] != in_main[v]) {
+							continue;
+						}
+						level[v] = std::max(level[v], level[p] + 1);
+					}
+					auto& levels = in_main[v] ? main_levels : deferred_levels;
+					if (levels.size() <= level[v]) {
+						levels.resize(level[v] + 1);
+					}
+					levels[level[v]].push_back(v);
+				}
+				for (auto* levels : {&main_levels, &deferred_levels}) {
+					for (auto& l : *levels) {
+						std::ranges::sort(l, by_id);
+						auto& group = sched.groups.emplace_back();
+						for (auto v : l) {
+							group.push_back(nodes[v].id);
+						}
+					}
+				}
+				result->schedules.emplace(nodes[root].id, std::move(sched));
+			}
+		}
+
 		return result;
 	}
 
@@ -497,6 +622,40 @@ namespace knurbs::graph {
 	std::vector<format_mismatch> plan::mismatches() const
 	{
 		return static_cast<const detail::plan_impl*>(this)->mismatch_list;
+	}
+
+	namespace {
+
+		const detail::root_schedule& schedule_of(const plan& p, node_id root)
+		{
+			auto& all = static_cast<const detail::plan_impl&>(p).schedules;
+			auto  it  = all.find(root);
+			if (it == all.end()) {
+				throw error::invalid_argument("plan: " + root.to_string() + " is not a clock root");
+			}
+			return it->second;
+		}
+
+	} // namespace
+
+	std::vector<root_info> plan::roots() const
+	{
+		return static_cast<const detail::plan_impl*>(this)->root_list;
+	}
+
+	std::vector<node_id> plan::schedule(node_id root) const
+	{
+		return schedule_of(*this, root).nodes;
+	}
+
+	std::size_t plan::deferred_start(node_id root) const
+	{
+		return schedule_of(*this, root).deferred;
+	}
+
+	std::vector<std::vector<node_id>> plan::independent_groups(node_id root) const
+	{
+		return schedule_of(*this, root).groups;
 	}
 
 } // namespace knurbs::graph
