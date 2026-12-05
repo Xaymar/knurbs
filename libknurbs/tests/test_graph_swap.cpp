@@ -750,14 +750,22 @@ static void test_concurrent_set_plan(void**)
 	}
 }
 
-// The last reference to the executor may go away on one of its own workers (here in recompile_needed).
+// The last reference to the executor may go away on one of its own workers (here in recompile_needed): that worker
+// deletes it once it is back from the call.
 static void test_last_release_on_worker(void**)
 {
 	auto              holder   = std::make_shared<ref<executor>>();
 	auto              go       = std::make_shared<std::latch>(1);
 	auto              released = std::make_shared<std::atomic<bool>>(false);
-	executor::options opts;
-	opts.recompile_needed = [holder, go, released] {
+	// Freed with the executor's options, so when the executor is deleted; records the thread that did it.
+	auto                 deleted_on = std::make_shared<std::atomic<std::thread::id>>();
+	std::shared_ptr<int> token(new int(0), [deleted_on](int* p) {
+		*deleted_on = std::this_thread::get_id();
+		delete p;
+	});
+	std::weak_ptr<int> alive = token;
+	executor::options  opts;
+	opts.recompile_needed = [holder, go, released, token = std::move(token)] {
 		go->wait();
 		ref<executor> last = std::move(*holder);
 		last               = {};
@@ -775,11 +783,13 @@ static void test_last_release_on_worker(void**)
 	knurbs::weak<executor> watch(f.exec);
 	f.exec = {};
 	assert_false(watch.expired());
+	assert_false(alive.expired());
 	go->count_down();
 	assert_true(wait_for([&] { return released->load(); }));
 	assert_true(watch.expired());
-	// The worker deletes the executor once it is back from the callback.
-	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	assert_true(wait_for([&] { return alive.expired(); }));
+	assert_true(deleted_on->load() != std::thread::id());
+	assert_true(deleted_on->load() != std::this_thread::get_id());
 	f.c->destruction_queue()->flush();
 }
 
