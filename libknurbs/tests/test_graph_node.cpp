@@ -56,7 +56,7 @@ static void test_fake_num_add_ports(void**)
 {
 	auto type  = knurbs::make<fake_num_add>();
 	auto ports = type->ports(*knurbs::data::create());
-	assert_int_equal(ports.groups.size(), 1);
+	assert_int_equal(ports.groups.size(), 2);
 	auto& g = ports.groups[0];
 	assert_true(g.name == "operands");
 	assert_true(g.count == arity::variadic);
@@ -66,9 +66,12 @@ static void test_fake_num_add_ports(void**)
 	assert_true(g.inputs[0].name == "operands");
 	assert_true(g.inputs[0].type.variable == "t");
 	assert_true(g.inputs[0].type.constraint == "numeric");
-	assert_int_equal(g.outputs.size(), 1);
-	assert_true(g.outputs[0].name == "result");
-	assert_true(g.outputs[0].type.variable == "t");
+	assert_true(g.outputs.empty());
+	auto& r = ports.groups[1];
+	assert_true(r.count == arity::single);
+	assert_int_equal(r.outputs.size(), 1);
+	assert_true(r.outputs[0].name == "result");
+	assert_true(r.outputs[0].type.variable == "t");
 }
 
 static void test_numbers_domain(void**)

@@ -508,7 +508,8 @@ class fake_const final : public fakes_detail::fake_type {
 	}
 };
 
-// The Add node: any number (at least 2) of numeric operands of one type t, one result of type t.
+// The Add node: any number (at least 2) of numeric operands of one type t (variadic group `operands`), one result of
+// type t (single group).
 class fake_num_add final : public fakes_detail::fake_type {
 	class instance final : public fakes_detail::fake_instance {
 		public:
@@ -543,14 +544,104 @@ class fake_num_add final : public fakes_detail::fake_type {
 		g.min         = 2;
 		g.auto_shrink = true;
 		g.inputs      = {port_decl{"operands", type_expr{{}, "t", "numeric"}, true}};
-		g.outputs     = {port_decl{"result", type_expr{{}, "t", {}}, true}};
-		return {{g}};
+		port_group out = fakes_detail::single({}, {port_decl{"result", type_expr{{}, "t", {}}, true}});
+		return {{g, out}};
 	}
 	ref<node_instance> create(const knurbs::data& settings) const override
 	{
 		auto inst = knurbs::make<instance>(stats);
 		inst->update(settings);
 		return inst;
+	}
+};
+
+// --- fakes for the graph model ---
+
+// Ports only (create() is never called by the model tests); the instance outputs nothing.
+namespace fakes_detail {
+	class null_instance final : public fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		knurbs::graph::format_map output_formats(const knurbs::graph::format_map&) override
+		{
+			return {};
+		}
+		knurbs::graph::value_map process(knurbs::graph::process_context&) override
+		{
+			++stats_->process;
+			return {};
+		}
+	};
+
+	class ports_only_type : public fake_type {
+		public:
+		using fake_type::fake_type;
+		ref<knurbs::graph::node_instance> create(const knurbs::data& settings) const override
+		{
+			auto inst = knurbs::make<null_instance>(stats);
+			inst->update(settings);
+			return inst;
+		}
+	};
+} // namespace fakes_detail
+
+// numbers domain: one input `in` of type int.
+class fake_int_sink final : public fakes_detail::ports_only_type {
+	public:
+	fake_int_sink() : ports_only_type("com.example.fake.int-sink", fakes_detail::numbers_domain_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "int")}, {})}};
+	}
+};
+
+// Exactly two `scene` slots (video-cpu `video`, audio `audio`), output `out`.
+class fake_transition final : public fakes_detail::ports_only_type {
+	public:
+	fake_transition() : ports_only_type("com.example.fake.transition", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		port_group g;
+		g.name   = "scene";
+		g.count  = arity::variadic;
+		g.min    = 2;
+		g.max    = 2;
+		g.inputs = {fakes_detail::port("video", "video-cpu"), fakes_detail::port("audio", "audio")};
+		return {{g, fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+};
+
+// video-cpu `in` to video-gpu `out`: the bridge the tests register for that pair.
+class fake_upload final : public fakes_detail::ports_only_type {
+	public:
+	fake_upload() : ports_only_type("com.example.fake.upload", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-gpu")})}};
+	}
+};
+
+// One input `in` of type video-gpu.
+class fake_gpu_sink final : public fakes_detail::ports_only_type {
+	public:
+	fake_gpu_sink() : ports_only_type("com.example.fake.gpu-sink", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-gpu")}, {})}};
+	}
+};
+
+// The settings int `outputs` (default 2) gives the video-cpu outputs out-1 .. out-<outputs>.
+class fake_outputs final : public fakes_detail::ports_only_type {
+	public:
+	fake_outputs() : ports_only_type("com.example.fake.outputs", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data& settings) const override
+	{
+		std::vector<port_decl> outs;
+		for (std::int64_t i = 1; i <= fakes_detail::int_or(settings, "outputs", 2); ++i) {
+			outs.push_back(fakes_detail::port("out-" + std::to_string(i), "video-cpu"));
+		}
+		return {{fakes_detail::single({}, std::move(outs))}};
 	}
 };
 
@@ -569,4 +660,9 @@ inline void register_fakes(knurbs::core& c)
 	r.add(knurbs::make<fake_wait>());
 	r.add(knurbs::make<fake_const>());
 	r.add(knurbs::make<fake_num_add>());
+	r.add(knurbs::make<fake_int_sink>());
+	r.add(knurbs::make<fake_transition>());
+	r.add(knurbs::make<fake_upload>());
+	r.add(knurbs::make<fake_gpu_sink>());
+	r.add(knurbs::make<fake_outputs>());
 }

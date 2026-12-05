@@ -60,8 +60,12 @@ target_sources(
     source/error.cpp
     source/graph/domain-impl.hpp
     source/graph/domain.cpp
+    source/graph/graph-impl.hpp
+    source/graph/graph.cpp
     source/graph/node.cpp
     source/graph/types.cpp
+    source/graph/typing.cpp
+    source/graph/typing.hpp
     source/locale.cpp
     source/log.cpp
     source/module-loader.cpp
