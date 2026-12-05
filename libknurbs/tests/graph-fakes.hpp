@@ -1,0 +1,572 @@
+#pragma once
+
+// Fake formats, domains and node types for the graph tests.
+
+#include <atomic>
+#include <latch>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "knurbs/core.hpp"
+#include "knurbs/data.hpp"
+#include "knurbs/graph/domain.hpp"
+#include "knurbs/graph/node.hpp"
+#include "knurbs/registry.hpp"
+
+namespace fakes_detail {
+	inline constexpr const char* numbers_domain_id = "com.example.numbers";
+	inline constexpr const char* pipeline_id       = "com.xaymar.knurbs.graph.pipeline";
+} // namespace fakes_detail
+
+class fake_format final : public knurbs::graph::format {
+	std::string type_;
+	std::string name_;
+
+	public:
+	fake_format(std::string type, std::string name) : type_(std::move(type)), name_(std::move(name)) {}
+	std::string_view type() const noexcept override
+	{
+		return type_;
+	}
+	bool equals(const knurbs::graph::format& other) const noexcept override
+	{
+		auto* o = dynamic_cast<const fake_format*>(&other);
+		return o && o->type_ == type_ && o->name_ == name_;
+	}
+	std::string describe() const override
+	{
+		return type_ + ":" + name_;
+	}
+};
+
+class fake_payload final : public knurbs::object {
+	public:
+	explicit fake_payload(int v) : value(v) {}
+	int value;
+};
+
+// Call counters, shared between a fake node type and the instances it creates.
+struct fake_stats {
+	std::atomic<int> process{0};
+	std::atomic<int> activate{0};
+	std::atomic<int> deactivate{0};
+};
+
+// (time, payload) pairs recorded by fake_sink.
+struct fake_record {
+	std::mutex                                       lock;
+	std::vector<std::pair<knurbs::graph::timestamp, int>> entries;
+};
+
+using knurbs::ref;
+
+namespace fakes_detail {
+
+	inline std::int64_t int_or(const knurbs::data& d, std::string_view key, std::int64_t def)
+	{
+		return d.has(key) ? d.get_int(key) : def;
+	}
+	inline std::string string_or(const knurbs::data& d, std::string_view key, std::string def)
+	{
+		return d.has(key) ? d.get_string(key) : std::move(def);
+	}
+	inline bool bool_or(const knurbs::data& d, std::string_view key, bool def)
+	{
+		return d.has(key) ? d.get_bool(key) : def;
+	}
+
+	inline int payload_of(const knurbs::graph::value_map& in, std::string_view key)
+	{
+		auto it = in.find(key);
+		if (it == in.end() || !it->second.payload) {
+			return 0;
+		}
+		auto* p = dynamic_cast<fake_payload*>(it->second.payload.get());
+		return p ? p->value : 0;
+	}
+
+	inline knurbs::graph::port_group single(std::vector<knurbs::graph::port_decl> in, std::vector<knurbs::graph::port_decl> out)
+	{
+		knurbs::graph::port_group g;
+		g.name    = "ports";
+		g.count   = knurbs::graph::arity::single;
+		g.inputs  = std::move(in);
+		g.outputs = std::move(out);
+		return g;
+	}
+
+	inline knurbs::graph::port_decl port(std::string name, std::string type)
+	{
+		return knurbs::graph::port_decl{std::move(name), knurbs::graph::type_expr{std::move(type), {}, {}}, true};
+	}
+
+	// Common instance state: counters, the reported format name and the settings every fake reads.
+	class fake_instance : public knurbs::graph::node_instance {
+		protected:
+		std::shared_ptr<fake_stats> stats_;
+		std::string                 format_ = "rgba";
+		std::int64_t                add_    = 0;
+		std::string                 pick_   = "a";
+		bool                        throw_  = false;
+		std::int64_t                fps_    = 60;
+
+		public:
+		explicit fake_instance(std::shared_ptr<fake_stats> s) : stats_(std::move(s)) {}
+		void update(const knurbs::data& settings) override
+		{
+			format_ = string_or(settings, "format", "rgba");
+			add_    = int_or(settings, "add", 0);
+			pick_   = string_or(settings, "pick", "a");
+			throw_  = bool_or(settings, "throw", false);
+			fps_    = int_or(settings, "fps", 60);
+		}
+		void activate() override
+		{
+			++stats_->activate;
+		}
+		void deactivate() override
+		{
+			++stats_->deactivate;
+		}
+		ref<knurbs::graph::format> fmt(std::string type) const
+		{
+			return knurbs::make<fake_format>(std::move(type), format_);
+		}
+		knurbs::graph::value make_value(int v, std::string type) const
+		{
+			return knurbs::graph::value{knurbs::make<fake_payload>(v), fmt(std::move(type))};
+		}
+	};
+
+	// Common type state: ID, domain, counters.
+	class fake_type : public knurbs::graph::node_type {
+		std::string id_;
+		std::string domain_;
+
+		public:
+		std::shared_ptr<fake_stats> stats = std::make_shared<fake_stats>();
+
+		fake_type(std::string id, std::string domain) : id_(std::move(id)), domain_(std::move(domain)) {}
+		std::string_view id() const noexcept override
+		{
+			return id_;
+		}
+		std::string_view domain() const noexcept override
+		{
+			return domain_;
+		}
+		std::string_view category() const noexcept override
+		{
+			return "Fakes";
+		}
+	};
+
+} // namespace fakes_detail
+
+using namespace knurbs::graph;
+
+// --- pipeline domain fakes ---
+
+class fake_source final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		int counter_ = 0;
+
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context&) override
+		{
+			++stats_->process;
+			return {{"out", make_value(++counter_, "video-cpu")}};
+		}
+	};
+
+	public:
+	fake_source() : fake_type("com.example.fake.source", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+class fake_add final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in") + static_cast<int>(add_), "video-cpu")}};
+		}
+	};
+
+	public:
+	fake_add() : fake_type("com.example.fake.add", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+class fake_mix final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			int sum = 0;
+			for (auto& [key, v] : ctx.inputs()) {
+				sum += fakes_detail::payload_of(ctx.inputs(), key);
+			}
+			return {{"out", make_value(sum, "video-cpu")}};
+		}
+	};
+
+	public:
+	fake_mix() : fake_type("com.example.fake.mix", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		port_group g;
+		g.name        = "in";
+		g.count       = arity::variadic;
+		g.min         = 0;
+		g.auto_shrink = true;
+		g.inputs      = {fakes_detail::port("in", "video-cpu")};
+		port_group out = fakes_detail::single({}, {fakes_detail::port("out", "video-cpu")});
+		return {{g, out}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+class fake_scene final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"video", fmt("video-cpu")}, {"audio", fmt("audio")}};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			int video = 0;
+			int audio = 0;
+			for (auto& [key, v] : ctx.inputs()) {
+				(key.ends_with(".video") ? video : audio) += fakes_detail::payload_of(ctx.inputs(), key);
+			}
+			return {{"video", make_value(video, "video-cpu")}, {"audio", make_value(audio, "audio")}};
+		}
+	};
+
+	public:
+	fake_scene() : fake_type("com.example.fake.scene", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		port_group g;
+		g.name        = "layer";
+		g.count       = arity::variadic;
+		g.min         = 0;
+		g.auto_shrink = false;
+		g.inputs      = {fakes_detail::port("video", "video-cpu"), fakes_detail::port("audio", "audio")};
+		port_group out = fakes_detail::single({}, {fakes_detail::port("video", "video-cpu"), fakes_detail::port("audio", "audio")});
+		return {{g, out}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+class fake_sink final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		std::shared_ptr<fake_record> record_;
+
+		public:
+		instance(std::shared_ptr<fake_stats> s, std::shared_ptr<fake_record> r) : fake_instance(std::move(s)), record_(std::move(r)) {}
+		format_map output_formats(const format_map&) override
+		{
+			return {};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			std::lock_guard guard(record_->lock);
+			record_->entries.emplace_back(ctx.time(), fakes_detail::payload_of(ctx.inputs(), "in"));
+			return {};
+		}
+	};
+
+	public:
+	std::shared_ptr<fake_record> record = std::make_shared<fake_record>();
+
+	fake_sink() : fake_type("com.example.fake.sink", fakes_detail::pipeline_id) {}
+	node_flags flags() const noexcept override
+	{
+		return node_flags::clock_root;
+	}
+	std::optional<rate> clock_rate(const knurbs::data& settings) const override
+	{
+		return rate{fakes_detail::int_or(settings, "fps", 60), 1};
+	}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats, record);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+class fake_switch final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		std::vector<std::string> active_inputs(const tick_info&) const override
+		{
+			return {pick_};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), pick_), "video-cpu")}};
+		}
+	};
+
+	public:
+	fake_switch() : fake_type("com.example.fake.switch", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single(
+			{fakes_detail::port("a", "video-cpu"), fakes_detail::port("b", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+class fake_throw final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			if (throw_) {
+				throw std::runtime_error("fake_throw");
+			}
+			return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in"), "video-cpu")}};
+		}
+	};
+
+	public:
+	fake_throw() : fake_type("com.example.fake.throw", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+// process() waits on `gate` (count it down from the test to release every call).
+class fake_wait final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		std::shared_ptr<std::latch> gate_;
+
+		public:
+		instance(std::shared_ptr<fake_stats> s, std::shared_ptr<std::latch> g) : fake_instance(std::move(s)), gate_(std::move(g)) {}
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt("video-cpu")}};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			gate_->wait();
+			return {{"out", make_value(fakes_detail::payload_of(ctx.inputs(), "in"), "video-cpu")}};
+		}
+	};
+
+	public:
+	std::shared_ptr<std::latch> gate = std::make_shared<std::latch>(1);
+
+	fake_wait() : fake_type("com.example.fake.wait", fakes_detail::pipeline_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		return {{fakes_detail::single({fakes_detail::port("in", "video-cpu")}, {fakes_detail::port("out", "video-cpu")})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats, gate);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+// --- numbers domain ---
+
+// Registers the domain com.example.numbers on `c` (char, short, int, long, half, float, double: class numeric;
+// float2: class vector).
+inline ref<knurbs::graph::domain> register_numbers_domain(knurbs::core& c)
+{
+	auto d = knurbs::graph::domain::create(fakes_detail::numbers_domain_id);
+	for (auto t : {"char", "short", "int", "long", "half", "float", "double"}) {
+		d->add_type(t, {"numeric"});
+	}
+	d->add_type("float2", {"vector"});
+	c.graph_domains().add(d);
+	return d;
+}
+
+// Output `out` of the fixed type in the setting `type`.
+class fake_const final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		std::string type_ = "int";
+
+		public:
+		using fake_instance::fake_instance;
+		void update(const knurbs::data& settings) override
+		{
+			fake_instance::update(settings);
+			type_ = fakes_detail::string_or(settings, "type", "int");
+		}
+		format_map output_formats(const format_map&) override
+		{
+			return {{"out", fmt(type_)}};
+		}
+		value_map process(process_context&) override
+		{
+			++stats_->process;
+			return {{"out", make_value(static_cast<int>(add_), type_)}};
+		}
+	};
+
+	public:
+	fake_const() : fake_type("com.example.fake.const", fakes_detail::numbers_domain_id) {}
+	port_set ports(const knurbs::data& settings) const override
+	{
+		return {{fakes_detail::single({}, {fakes_detail::port("out", fakes_detail::string_or(settings, "type", "int"))})}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+// The Add node: any number (at least 2) of numeric operands of one type t, one result of type t.
+class fake_num_add final : public fakes_detail::fake_type {
+	class instance final : public fakes_detail::fake_instance {
+		public:
+		using fake_instance::fake_instance;
+		format_map output_formats(const format_map& inputs) override
+		{
+			for (auto& [key, f] : inputs) {
+				if (f) {
+					return {{"result", f}};
+				}
+			}
+			return {};
+		}
+		value_map process(process_context& ctx) override
+		{
+			++stats_->process;
+			int sum = 0;
+			for (auto& [key, v] : ctx.inputs()) {
+				sum += fakes_detail::payload_of(ctx.inputs(), key);
+			}
+			return {{"result", knurbs::graph::value{knurbs::make<fake_payload>(sum), {}}}};
+		}
+	};
+
+	public:
+	fake_num_add() : fake_type("com.example.fake.num-add", fakes_detail::numbers_domain_id) {}
+	port_set ports(const knurbs::data&) const override
+	{
+		port_group g;
+		g.name        = "operands";
+		g.count       = arity::variadic;
+		g.min         = 2;
+		g.auto_shrink = true;
+		g.inputs      = {port_decl{"operands", type_expr{{}, "t", "numeric"}, true}};
+		g.outputs     = {port_decl{"result", type_expr{{}, "t", {}}, true}};
+		return {{g}};
+	}
+	ref<node_instance> create(const knurbs::data& settings) const override
+	{
+		auto inst = knurbs::make<instance>(stats);
+		inst->update(settings);
+		return inst;
+	}
+};
+
+// Registers the numbers domain and every fake node type with `c`.
+inline void register_fakes(knurbs::core& c)
+{
+	register_numbers_domain(c);
+	auto& r = c.registry();
+	r.add(knurbs::make<fake_source>());
+	r.add(knurbs::make<fake_add>());
+	r.add(knurbs::make<fake_mix>());
+	r.add(knurbs::make<fake_scene>());
+	r.add(knurbs::make<fake_sink>());
+	r.add(knurbs::make<fake_switch>());
+	r.add(knurbs::make<fake_throw>());
+	r.add(knurbs::make<fake_wait>());
+	r.add(knurbs::make<fake_const>());
+	r.add(knurbs::make<fake_num_add>());
+}
