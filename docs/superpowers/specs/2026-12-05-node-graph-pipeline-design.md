@@ -140,7 +140,8 @@ Chosen by Xaymar: **1** (2026-12-05).
   - `video-cpu`: a reference-counted frame in system memory (software
     decoders, some capture APIs, software encoders), with the same
     descriptor.
-  - `video-list`: an ordered list of GPU video frames (see Loops).
+  - `list.X`: an ordered list of values of any other wire type X, such as
+    `list.video-gpu` or `list.audio` (see Lists).
   - `audio`: a block of planar float samples on the core audio clock, with
     channel layout and sample rate.
   - `packets`: encoded packets plus codec parameters (encoder to output).
@@ -417,10 +418,34 @@ length before it runs. A hard upper limit on N, and on the total passes in a
 plan, protects against mistakes; the values are the builder's call.
 
 A repeat group can also *collect* an output of every iteration into a
-`video-list`, and an *index* node picks a frame out of a list. That covers the
+list, and a *get* node picks one item out of a list. That covers the
 bloom pattern: a repeat group downsamples N times and collects every level,
 and a second repeat group upsamples N times, blending each step with the
 matching collected level as a side-chain input.
+
+### Lists
+
+Decided by Xaymar on 2026-12-05, replacing the earlier `video-list` type.
+Lists work like arrays in Unreal Blueprint or Unity Visual Scripting: any
+wire type can be made into a list.
+
+- Every domain has, for each of its wire types X, a list type `list.X`.
+  Lists of lists do not exist in the first version.
+- A port can be declared as a list of a type variable, so one node works for
+  lists of any type; the element side and the list side bind the same
+  variable.
+- A list's length is known when the plan is compiled: every list comes from
+  a fixed number of slots or a fixed repeat count. This keeps plans static
+  and memory predictable.
+- Lists are never bridged automatically. A list of `video-cpu` does not
+  connect to a list of `video-gpu`; the user converts items explicitly.
+- Core list nodes: *make list* (variadic items), *collect* (from a repeat
+  group), *get* (an index, absolute or relative to the repeat iteration,
+  also in reverse), *length* (a control value) and *concat* (joins lists of
+  the same type).
+- Execution wires (explicit control flow, as in Blueprint) are not part of
+  the first version. Data dependencies already order the graph; whether
+  they would help loops is to be seen once the editor exists.
 
 ### Feedback
 
@@ -709,8 +734,8 @@ follow after v1.
 - Convert nodes may be fused into the next shader pass by the compiler.
 - Nodes run at the rate of their fastest downstream clock; slower consumers
   take the newest earlier result.
-- Repeat groups with a compile-time count, a `video-list` wire type and an
-  index node, for bloom-style mip chains.
+- Repeat groups with a compile-time count, generic lists and a get node,
+  for bloom-style mip chains.
 - The previous-frame node as the only way to close a cycle.
 - Shader graphs generate GLSL, compiled with glslang and cached as SPIR-V.
 - Built-in effects ship as templates where fast enough.
