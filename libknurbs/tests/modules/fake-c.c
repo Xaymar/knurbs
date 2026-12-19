@@ -86,7 +86,7 @@ KNURBS_MODULE_EXPORT void knurbs_module_load(knurbs_module_t* m)
 	param->gain = 5;
 
 	struct knurbs_type_info info = {
-		sizeof(struct knurbs_type_info), "com.example.fake.c", KNURBS_TYPE_SOURCE, 2, fake_c_defaults, fake_c_properties, param, fake_c_free_param,
+		sizeof(struct knurbs_type_info), "com.example.fake.c", KNURBS_TYPE_NODE, 2, fake_c_defaults, fake_c_properties, param, fake_c_free_param,
 	};
 	/* From here on the library owns param, whether or not the call succeeds. */
 	if (knurbs_registry_add(m, &info) == KNURBS_OK) {

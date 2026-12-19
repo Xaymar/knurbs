@@ -20,11 +20,7 @@ using namespace knurbs;
 
 #define KNURBS_CHECK_KIND(c_name, cpp_name) static_assert(static_cast<int>(c_name) == static_cast<int>(type_kind::cpp_name))
 
-KNURBS_CHECK_KIND(KNURBS_TYPE_SOURCE, source);
-KNURBS_CHECK_KIND(KNURBS_TYPE_FILTER, filter);
-KNURBS_CHECK_KIND(KNURBS_TYPE_TRANSITION, transition);
-KNURBS_CHECK_KIND(KNURBS_TYPE_ENCODER, encoder);
-KNURBS_CHECK_KIND(KNURBS_TYPE_OUTPUT, output);
+KNURBS_CHECK_KIND(KNURBS_TYPE_NODE, node);
 KNURBS_CHECK_KIND(KNURBS_TYPE_SERVICE, service);
 
 #undef KNURBS_CHECK_KIND

@@ -36,6 +36,12 @@ namespace knurbs::detail {
 		public:
 		explicit registry_impl(const core& c) noexcept : core_(c) {}
 
+		// The core this registry belongs to.
+		const core& owner() const noexcept
+		{
+			return core_;
+		}
+
 		void                   add(ref<type> t, std::string_view owner_module);
 		void                   add_alias(std::string_view old_id, std::string_view new_id, std::string_view owner_module);
 		ref<type>              find(std::string_view id) const;

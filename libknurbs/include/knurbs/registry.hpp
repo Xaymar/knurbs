@@ -18,15 +18,11 @@ namespace knurbs {
 
 	// Values are only ever appended.
 	enum class type_kind : std::uint8_t {
-		source,
-		filter,
-		transition,
-		encoder,
-		output,
+		node,
 		service,
 	};
 
-	// A registrable kind of source, filter, transition, encoder, output or service, implemented by a plugin. This is a
+	// A registrable kind of node or service, implemented by a plugin. This is a
 	// plugin interface: virtual functions are only ever appended. An implementation must be thread-safe, and its id()
 	// and kind() must never change once it is registered: the registry reads both once, in add().
 	//
