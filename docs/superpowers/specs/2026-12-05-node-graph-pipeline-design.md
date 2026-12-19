@@ -330,7 +330,9 @@ by recompiling, so a scene switch costs nothing extra. Node instances get
 `activate` and `deactivate` notifications, so a browser source can refresh or
 media can restart the way users expect. A node can be marked **keep active**
 (a capture that is slow to start, for example), and then it runs whenever its
-plan does, even when nothing shows it.
+plan does, even when nothing shows it. A scene the frontend is *preparing* for a
+switch is active in the same way until the switch completes or is cancelled
+(see Readiness).
 
 ### Compilation: from graph to plan
 
@@ -362,7 +364,8 @@ The compiler:
    never twice. When they don't (60 and 50, or 60 and 59.94), picking the
    nearest earlier result would judder, so the node also runs at the other
    root's tick times. The rule is: a node runs at most once per distinct
-   timestamp. My call.
+   timestamp. My call. Source-paced clock roots and irregular sources are
+   covered in Timing and readiness.
 6. **Orders and partitions** the work: a dependency order per lane, with the
    independent branches marked so the executor can run them in parallel.
 
@@ -376,10 +379,11 @@ next tick boundary. Wires never silently change format mid-plan.
   nanoseconds) from the core design, so all canvases and audio stay in sync.
   On a tick, the executor runs the part of the plan that feeds that root and
   hasn't already run for this time.
-- **Async sources** (cameras, media players, capture cards) produce frames on
-  their own threads into a small timestamped buffer. On a tick, their node
-  outputs the frame that matches the tick time, so audio and video from the
-  same source stay aligned.
+- **Async sources** (cameras, media players, capture cards, game and display
+  capture) produce frames on their own threads into a small timestamped
+  buffer. On a tick, their node outputs the frame for the tick time as
+  defined in Timing and readiness, so audio and video from the same source
+  stay aligned.
 - **GPU lane.** Worker threads record command buffers for independent
   branches in parallel. One submit thread per `VkQueue` takes the recorded
   work in plan order, with timeline semaphores between dependent work. Where
@@ -406,6 +410,114 @@ next tick boundary. Wires never silently change format mid-plan.
   logged, as in the core design. Its outputs then carry a defined fallback
   (a transparent frame, silence, no packets) so the rest of the graph keeps
   running, and the node shows an error state in the editor.
+
+### Timing and readiness
+
+Amendment requested by Xaymar on 2026-12-19. The overall goal (Xaymar,
+2026-12-19) is several outputs running side by side, each with its own scenes,
+frame rate and audio streams. Three cases must work (Xaymar, 2026-12-19):
+
+- direct one-frame-in, one-frame-out recording of display or game capture;
+- recording and streaming at a fixed frame rate;
+- streaming to several outputs with different frame rates at once.
+
+On top of that, sources that deliver frames irregularly (game capture, display
+capture of a VRR monitor, variable-rate media) must not break any of these,
+and a scene can only be switched to once everything in it is loaded and ready
+to play.
+
+#### Clock roots
+
+Every canvas is a clock root of one of two kinds (Xaymar, 2026-12-19):
+
+- **Fixed-rate** ("ticking"): ticks at its frame rate on the core clock, as in
+  Compilation step 5. Used for streaming and fixed-rate recording. Several
+  fixed-rate canvases at different rates run side by side.
+- **Source-paced** ("non-ticking"): has no rate of its own. Its setting names
+  one *pacing node* upstream of it, a capture node that reports per-frame
+  capture times. The canvas ticks once for every new frame that node
+  delivers, at that frame's capture time. Everything feeding the canvas is
+  evaluated at those times, so a capture-to-encoder branch is an exact 1:1
+  copy, and a branch with overlays or a webcam still works because those are
+  sampled at the game's frame times. The encoder receives real per-frame
+  timestamps and writes a variable-rate file, so a source-paced canvas suits
+  recording, not streaming services that expect a fixed rate.
+
+The compiler rejects a source-paced canvas whose pacing node is not upstream
+of it or does not report capture times, with a diagnostic naming both.
+Audio sinks keep their own clock on the core audio clock; video frame rates
+never change audio timing, so each output's audio (its scenes' audio plus any
+mixers wired to it) needs nothing new.
+
+#### Sharing nodes across clock roots
+
+The rule from Compilation step 5 stands for every kind of root: a node runs at
+most once per distinct timestamp. A game capture feeding a 1:1 recording and a
+60 fps stream is captured once; each frame is evaluated once for the 1:1 branch
+and the stream samples it at its own tick times. Nodes that can be evaluated
+at any moment (scenes, 3D, transitions, generated content) are rendered exactly
+at each tick time. Captured nodes can't invent frames, so they answer with a
+sample, as below.
+
+The earlier "slower consumers take the newest earlier result" note is
+replaced by this rule: evenly dividing rates reuse a result because the
+timestamps coincide, not because a nearby result is close enough.
+
+#### Irregular sources
+
+Every frame from a capture or async source carries its capture time on the
+core clock. On a tick at time *t*, the node outputs the newest frame captured
+at or before *t − d*, where *d* is a per-source delay setting. The delay
+absorbs uneven arrival (a frame captured just before *t* but delivered just
+after it); its default is the builder's call, at most one frame interval of
+the source.
+
+- **No new frame since the last tick:** a fixed-rate canvas repeats the last
+  frame (Xaymar, 2026-12-19). The repeated frame is flagged *unchanged*, so
+  any node whose inputs are all unchanged and that has no time-dependent
+  state reuses its previous result instead of running again (my call). This
+  saves GPU time when a game drops from 60 to 30 fps.
+- **Source-paced canvas:** no frame means no tick, so the recording simply
+  has a gap until the game delivers again (Xaymar, 2026-12-19). Audio keeps
+  running.
+- **Frame blending** between the two neighbouring frames is available only as
+  an explicit node, marked ⚠️ as expensive (my call). Nothing blends behind
+  the user's back.
+
+#### Readiness
+
+Every node instance reports a state: **loading**, **ready** or **failed**
+(my call on the names). Sources that open a device, load media or start a
+browser report loading until their first usable output; most nodes are ready
+as soon as they are created. A failed node counts as ready for switching,
+because it already shows its defined fallback and must not block a switch
+forever.
+
+Readiness flows along wires: a node's *upstream readiness* is ready only when
+it and everything feeding it is ready. The transition node sees the upstream
+readiness of its target input (my call: readiness travels with the data, so no
+separate wire is needed and control wires stay out of v1).
+
+**Switching** (Xaymar, 2026-12-19, option "wait until ready"):
+
+1. When the user switches scenes, the frontend first *prepares* the target:
+   its branch becomes active without being shown (as with keep active), so its
+   sources start loading. In studio mode the preview scene is already active,
+   so it is usually prepared before the switch.
+2. The transition waits and starts by itself once the target is ready.
+3. If the target is not ready after a timeout (5 s by default, adjustable;
+   my call), the transition starts anyway and the frontend shows which
+   node held it up.
+
+**Video transitions with a hold segment** (Xaymar, 2026-12-19): a video
+(stinger-style) transition can mark a segment of its clip to loop while the
+target is not ready. It plays up to the segment, repeats the segment until its
+target input reports ready, then plays out the rest. Transitions without a
+hold segment simply wait before starting, as above. The clip reaches the
+transition node as an ordinary input wired from a media node, and the
+segment's loop-in and loop-out points are settings of the transition node (my
+call), so the graph editor shows exactly what the transition plays and what
+it is waiting for.
 
 ### Loops
 
@@ -685,7 +797,10 @@ follow after v1.
   repeat group expansion and rate assignment, all on fake node types without a
   GPU.
 - **Executor:** every node runs at most once per tick (counted by fake nodes),
-  fan-out, multi-rate canvases, plan swaps while running (threaded stress
+  fan-out, multi-rate canvases (60 with 50 and 30, plus a source-paced
+  canvas fed by a fake capture with jittered frame times: one evaluation per
+  distinct timestamp, repeats and gaps as specified, unchanged-frame reuse),
+  readiness propagation and switch waiting with timeout, plan swaps while running (threaded stress
   test), node failure fallback.
 - **GPU:** headless image tests of shader graphs and built-in templates against
   reference images, on Windows and Linux.
@@ -728,12 +843,22 @@ follow after v1.
   (2D painter's order) layers; the 3D modes have an optional ignore-depth
   setting; blending must work properly (2026-12-05).
 - Approach 1: one graph runtime as the core (2026-12-05).
+- Overall goal: several outputs, each with its own scenes, frame rate and
+  audio streams (2026-12-19).
+- Supported cases: 1:1 recording of display or game capture, fixed-rate
+  recording and streaming, and several outputs at different frame rates
+  (2026-12-19).
+- Fixed-rate ("ticking") canvases repeat the last frame when a source has no
+  new one; source-paced ("non-ticking") canvases leave a gap (2026-12-19).
+- A switch to a scene that isn't ready waits until it is ready; video
+  transitions can loop a segment while they wait (2026-12-19).
 
 ## My calls (open to correction)
 
 - Convert nodes may be fused into the next shader pass by the compiler.
-- Nodes run at the rate of their fastest downstream clock; slower consumers
-  take the newest earlier result.
+- Nodes run at the times of every clock root downstream of them, at most once
+  per distinct timestamp (replaces "slower consumers take the newest earlier
+  result", 2026-12-19).
 - Repeat groups with a compile-time count, generic lists and a get node,
   for bloom-style mip chains.
 - The previous-frame node as the only way to close a cycle.
@@ -756,6 +881,14 @@ follow after v1.
   camera, and back-to-front sorting of transparent 3D layers.
 - Scenes composite in linear light at 16-bit float with premultiplied alpha,
   at the scene's own resolution and primaries.
+- Unchanged frames let nodes with unchanged inputs and no time-dependent
+  state reuse their previous result.
+- Frame blending only as an explicit ⚠️ node.
+- Readiness states loading, ready and failed; failed counts as ready for
+  switching; readiness travels with the data rather than on a control wire.
+- Switch timeout of 5 s by default, after which the transition starts anyway
+  and names the node that held it up.
+- Hold-segment loop points are transition node settings.
 
 ## Left to the builder
 
@@ -765,6 +898,9 @@ follow after v1.
 - The exact set of shader graph nodes in the first version.
 - Whether an async compute queue is used in the first version.
 - Result pooling and memory budgets for frames.
+- The default per-source delay for irregular sources.
+- How a node declares that it has time-dependent state (and so can't reuse
+  its result on unchanged inputs).
 
 ## Risks
 
