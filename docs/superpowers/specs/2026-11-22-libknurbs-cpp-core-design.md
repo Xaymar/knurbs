@@ -392,6 +392,11 @@ Each layer has its own tests and is usable before the next one starts.
      plugin renders differently. It hands over or receives frames, and the
      core converts them to whatever the consumer asked for (canvas format,
      encoder format, preview) through one conversion path.
+> **Layers 6 to 8 are superseded** by the node graph design
+> (`2026-12-05-node-graph-pipeline-design.md`, Xaymar, 2026-12-05): the graph
+> runtime, the GPU and audio lanes, and encoders and outputs as node types
+> replace them. The text below is kept for the history of the decisions.
+
 6. **Sources, filters, transitions, scenes and canvases:** the source graph,
    with each canvas owning its own clock, frame rate, format, resolution and
    render schedule. There is one core clock (monotonic, in nanoseconds). Every
