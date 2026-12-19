@@ -458,6 +458,9 @@ static void save_load_test(void **state)
 	obs_source_remove(b);
 	obs_source_release(a);
 	obs_source_release(b);
+	/* sources are destroyed on another thread; without waiting, "b" can
+	 * still exist and the loaded copy gets renamed to "b 2" */
+	obs_wait_for_destroy_queue();
 
 	/* load everything back */
 	obs_load_sources(sources, NULL, NULL);
