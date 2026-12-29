@@ -1,3 +1,7 @@
+.. image:: branding/knurbs.svg
+   :alt: Knurbs icon
+   :width: 128
+
 Knurbs
 ======
 
